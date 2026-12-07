@@ -8,6 +8,7 @@ Two-phase design per account:
 
 import argparse
 import base64
+import copy
 import json
 import logging
 import os
@@ -43,6 +44,10 @@ ONBOARDING_HISTORY_DAYS = 90
 # These two settings tune that:
 FALLBACK_LOOKBACK_HOURS = 24   # used when an account has no last_scan yet
 SCAN_OVERLAP_SECONDS = 600     # re-check this much older mail, in case Gmail indexed it late
+
+# state.json is only committed when something changed. A run that changes nothing
+# but the last_scan time does not commit, unless the saved last_scan is this old.
+LAST_SCAN_MAX_AGE_SECONDS = 6 * 3600
 HTTP_TIMEOUT_SECONDS = 30
 
 # Dry run: read everything, log what would change, modify nothing.
@@ -106,6 +111,31 @@ def save_state(state: dict) -> None:
     resp = requests.put(_state_url(), headers=_gh_headers(), json=payload, timeout=HTTP_TIMEOUT_SECONDS)
     resp.raise_for_status()
     log.info("state.json saved")
+
+
+def _without_last_scan(state: dict) -> dict:
+    return {
+        email: {k: v for k, v in acct.items() if k != "last_scan"}
+        for email, acct in state.get("accounts", {}).items()
+    }
+
+
+def state_changed(before: dict, after: dict, now: float | None = None) -> bool:
+    """Should state.json be committed?
+
+    Yes when anything other than last_scan changed (lists, onboarded flag, new account).
+    Otherwise only when a saved last_scan is missing or older than LAST_SCAN_MAX_AGE_SECONDS,
+    so the lookback window stays small without a commit on every run."""
+    if _without_last_scan(before) != _without_last_scan(after):
+        return True
+    now = time.time() if now is None else now
+    for email, acct in after.get("accounts", {}).items():
+        if not acct.get("last_scan"):
+            continue
+        old = before.get("accounts", {}).get(email, {}).get("last_scan")
+        if not old or now - old >= LAST_SCAN_MAX_AGE_SECONDS:
+            return True
+    return False
 
 
 def account_state(state: dict, email: str) -> dict:
@@ -533,9 +563,13 @@ def main():
         log.error("No accounts configured. Set GMAIL_ACCOUNT_1, GMAIL_ACCOUNT_2, ... env vars.")
         sys.exit(1)
 
+    before = copy.deepcopy({k: v for k, v in state.items() if k != "_sha"})
     results = [run_account(email, token_json, state) for email, token_json in accounts]
 
-    save_state(state)
+    if state_changed(before, state):
+        save_state(state)
+    else:
+        log.info("state.json unchanged, nothing to commit")
     if DRY_RUN:
         log.info(f"[DRY RUN] complete: {_dry_run_changes} message changes would be made")
     if not all(results):

@@ -29,7 +29,6 @@ Thanks for wanting to help. ZzMail is intentionally small, so a good change is e
 - Grow the test suite. `tests/fake_gmail.py` is a minimal fake, so extending it (for example to honor date filters in queries) unlocks more tests.
 - Make labels and the receipt pattern configurable from a file instead of constants.
 - Support more than five accounts in the workflow without editing the `env` block.
-- Skip the `state.json` commit when nothing changed.
 
 ## License
 

@@ -467,6 +467,109 @@ class TestSplitFriendships(Base):
         self.assertEqual(self.g.labels_of(reply), {"INBOX", "UNREAD"})
 
 
+class TestStateChanged(unittest.TestCase):
+    T = 1_800_000_000
+
+    def st(self, last_scan=None, **kw):
+        a = {"onboarded": True, "whitelist": [], "blocklist": []}
+        a.update(kw)
+        if last_scan is not None:
+            a["last_scan"] = last_scan
+        return {"accounts": {"a@example.com": a}}
+
+    def test_identical_state_is_unchanged(self):
+        self.assertFalse(zz.state_changed(self.st(self.T - 600), self.st(self.T - 600), self.T))
+
+    def test_only_last_scan_moving_is_unchanged(self):
+        self.assertFalse(zz.state_changed(self.st(self.T - 1800), self.st(self.T), self.T))
+
+    def test_new_whitelist_entry_is_a_change(self):
+        self.assertTrue(zz.state_changed(self.st(self.T), self.st(self.T, whitelist=["f@example.com"]), self.T))
+
+    def test_new_blocklist_entry_is_a_change(self):
+        self.assertTrue(zz.state_changed(self.st(self.T), self.st(self.T, blocklist=["x@example.com"]), self.T))
+
+    def test_onboarding_flag_is_a_change(self):
+        self.assertTrue(zz.state_changed(self.st(onboarded=False), self.st(self.T, onboarded=True), self.T))
+
+    def test_new_account_is_a_change(self):
+        self.assertTrue(zz.state_changed({"accounts": {}}, self.st(self.T), self.T))
+
+    def test_stale_last_scan_forces_a_save(self):
+        old = self.T - zz.LAST_SCAN_MAX_AGE_SECONDS
+        self.assertTrue(zz.state_changed(self.st(old), self.st(self.T), self.T))
+
+    def test_just_under_the_age_limit_does_not_save(self):
+        old = self.T - zz.LAST_SCAN_MAX_AGE_SECONDS + 60
+        self.assertFalse(zz.state_changed(self.st(old), self.st(self.T), self.T))
+
+    def test_account_with_no_saved_last_scan_is_saved_once(self):
+        self.assertTrue(zz.state_changed(self.st(), self.st(self.T), self.T))
+
+
+class TestMainOnlyCommitsOnChange(unittest.TestCase):
+    NOW = 1_800_000_000
+
+    def tearDown(self):
+        zz.DRY_RUN = False
+        zz._dry_run_changes = 0
+
+    def run_main(self, state, mail=()):
+        from unittest import mock
+        g = FakeGmail()
+        for sender in mail:
+            g.add_message(sender, ts=self.NOW - 60)
+        env = {"GMAIL_ACCOUNT_1": 'a@example.com:{"x": 1}', "GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "argv", ["filter.py"]), \
+                mock.patch.object(zz.time, "time", return_value=self.NOW), \
+                mock.patch.object(zz, "build_service", return_value=g), \
+                mock.patch.object(zz, "load_state", return_value=state), \
+                mock.patch.object(zz, "save_state") as save:
+            zz.main()
+        return save
+
+    def state(self, last_scan, **kw):
+        a = {"onboarded": True, "last_scan": last_scan, "whitelist": [], "blocklist": []}
+        a.update(kw)
+        return {"accounts": {"a@example.com": a}, "_sha": "abc"}
+
+    def test_quiet_run_makes_no_commit(self):
+        save = self.run_main(self.state(self.NOW - 1800))
+        save.assert_not_called()
+
+    def test_mail_being_sorted_alone_makes_no_commit(self):
+        # Sorting mail changes Gmail, not state.json, unless a list changes.
+        save = self.run_main(self.state(self.NOW - 1800), mail=["stranger@example.com"])
+        save.assert_not_called()
+
+    def test_new_contact_makes_a_commit(self):
+        from unittest import mock
+        g_state = self.state(self.NOW - 1800)
+        with mock.patch.object(zz, "_complete_half_friendships", return_value={"pal@example.com"}):
+            save = self.run_main(g_state)
+        save.assert_called_once()
+        self.assertEqual(g_state["accounts"]["a@example.com"]["whitelist"], ["pal@example.com"])
+
+    def test_stale_last_scan_makes_a_commit(self):
+        save = self.run_main(self.state(self.NOW - 7 * 3600))
+        save.assert_called_once()
+
+    def test_failed_account_still_exits_nonzero_without_a_commit(self):
+        from unittest import mock
+        env = {"GMAIL_ACCOUNT_1": 'a@example.com:{"x": 1}', "GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "argv", ["filter.py"]), \
+                mock.patch.object(zz.time, "time", return_value=self.NOW), \
+                mock.patch.object(zz, "build_service", side_effect=RuntimeError("boom")), \
+                mock.patch.object(zz, "load_state", return_value=self.state(self.NOW - 1800)), \
+                mock.patch.object(zz, "save_state") as save:
+            with self.assertRaises(SystemExit) as cm:
+                zz.main()
+        self.assertEqual(cm.exception.code, 1)
+        save.assert_not_called()
+
+
 class DryRunBase(unittest.TestCase):
     def setUp(self):
         self._orig = (zz.DRY_RUN, zz._dry_run_changes)

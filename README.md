@@ -139,7 +139,7 @@ Things to know:
 
 ## How it works
 
-Each run loads `state.json`, processes every account, then saves `state.json` back as a commit by the `ZzMail` bot. Gmail is accessed through the official Gmail API using the refresh tokens in your secrets. State is read and written through the GitHub contents API with the workflow's built in `GITHUB_TOKEN`.
+Each run loads `state.json` and processes every account. If anything changed, it saves `state.json` back as a commit by the `ZzMail` bot. Runs that change nothing make no commit. Gmail is accessed through the official Gmail API using the refresh tokens in your secrets. State is read and written through the GitHub contents API with the workflow's built in `GITHUB_TOKEN`.
 
 | File | Purpose |
 |------|---------|
@@ -192,6 +192,7 @@ There are no config files. Behavior is set by constants at the top of `filter.py
 | `RECEIPT_RE` | see sorting rules | Pattern for the finance rule. |
 | `ONBOARDING_HISTORY_DAYS` | `90` | Lookback for the first whitelist seed. |
 | `FALLBACK_LOOKBACK_HOURS` | `24` | Lookback for an account that has no `last_scan` yet. |
+| `LAST_SCAN_MAX_AGE_SECONDS` | `21600` | Save `state.json` anyway if the stored `last_scan` is older than this, even when nothing else changed. |
 | `SCAN_OVERLAP_SECONDS` | `600` | How far before the last run to re-check, in case Gmail indexed mail late. |
 | `HTTP_TIMEOUT_SECONDS` | `30` | Timeout for GitHub API calls. |
 | `ZZMAIL_DRY_RUN` (env) | unset | Set to `1` for a dry run. Same as `--dry-run`. |
@@ -232,7 +233,7 @@ These are open invitations to improve things.
 - **Exact address matching.** Two addresses from the same company are separate senders.
 - **Snippet based keywords.** Only Gmail's short preview is checked.
 - **500 message cap per query.** A huge backlog may take several runs.
-- **Commit noise.** `state.json` is committed on every run.
+- **Quiet runs are not committed.** `state.json` is only committed when a list, flag, or account changed, or when the saved `last_scan` is more than 6 hours old. A run that sorts mail but learns no new contacts leaves your history alone.
 
 ## Running the tests
 
