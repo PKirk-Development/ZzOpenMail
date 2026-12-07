@@ -1,0 +1,431 @@
+"""
+ZzMail - Gmail inbox organizer
+
+Two-phase design per account:
+  Onboarding (first run): create labels, full 90-day whitelist seed, bulk triage all unread
+  Ongoing (every run):    incremental sent scan (last 2hrs), rescue/vaporize/spam/triage
+"""
+
+import base64
+import json
+import logging
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+import requests
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stdout,
+)
+log = logging.getLogger("zzmail")
+
+SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
+
+LABELS = ["Zz. Later", "Zz. News", "Zz. Finances", "Zz. Vaporize"]
+
+RECEIPT_RE = re.compile(
+    r"receipt|order confirmation|invoice|your purchase|transaction|billing",
+    re.IGNORECASE,
+)
+
+ONBOARDING_HISTORY_DAYS = 90
+INCREMENTAL_HOURS = 2
+HTTP_TIMEOUT_SECONDS = 30
+
+
+# ---------------------------------------------------------------------------
+# State via GitHub API
+# ---------------------------------------------------------------------------
+
+def _gh_headers():
+    token = os.environ["GITHUB_TOKEN"]
+    return {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+
+
+def _state_url():
+    repo = os.environ["GITHUB_REPOSITORY"]
+    return f"https://api.github.com/repos/{repo}/contents/state.json"
+
+
+def load_state() -> dict:
+    resp = requests.get(_state_url(), headers=_gh_headers(), timeout=HTTP_TIMEOUT_SECONDS)
+    if resp.status_code == 404:
+        log.info("state.json not found — starting fresh")
+        return {"accounts": {}, "_sha": None}
+    resp.raise_for_status()
+    data = resp.json()
+    content = json.loads(base64.b64decode(data["content"]).decode())
+    content["_sha"] = data["sha"]
+    return content
+
+
+def save_state(state: dict) -> None:
+    sha = state.pop("_sha", None)
+    payload = {
+        "message": f"ZzMail: update state {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        "content": base64.b64encode(json.dumps(state, indent=2).encode()).decode(),
+        "committer": {"name": "ZzMail", "email": "zzmail-bot@users.noreply.github.com"},
+    }
+    if sha:
+        payload["sha"] = sha
+    resp = requests.put(_state_url(), headers=_gh_headers(), json=payload, timeout=HTTP_TIMEOUT_SECONDS)
+    resp.raise_for_status()
+    log.info("state.json saved")
+
+
+def account_state(state: dict, email: str) -> dict:
+    state.setdefault("accounts", {}).setdefault(email, {
+        "onboarded": False,
+        "whitelist": [],
+        "blocklist": [],
+    })
+    return state["accounts"][email]
+
+
+# ---------------------------------------------------------------------------
+# Gmail helpers
+# ---------------------------------------------------------------------------
+
+def build_service(token_json: str):
+    creds = Credentials.from_authorized_user_info(json.loads(token_json), SCOPES)
+    if creds.expired and creds.refresh_token:
+        creds.refresh(Request())
+    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+
+def ensure_labels(service) -> dict[str, str]:
+    """Return {label_name: label_id}, creating any missing labels.
+    Always fetches live Gmail state — never creates duplicates."""
+    existing = {
+        l["name"]: l["id"]
+        for l in service.users().labels().list(userId="me").execute().get("labels", [])
+    }
+    label_ids = {}
+    for name in LABELS:
+        if name in existing:
+            label_ids[name] = existing[name]
+        else:
+            created = service.users().labels().create(
+                userId="me",
+                body={"name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show"},
+            ).execute()
+            label_ids[name] = created["id"]
+            log.info(f"Created label: {name}")
+    return label_ids
+
+
+def list_messages(service, query: str, max_results: int = 500) -> list[str]:
+    ids = []
+    page_token = None
+    while True:
+        kwargs = {"userId": "me", "q": query, "maxResults": min(max_results - len(ids), 100)}
+        if page_token:
+            kwargs["pageToken"] = page_token
+        resp = service.users().messages().list(**kwargs).execute()
+        ids.extend(m["id"] for m in resp.get("messages", []))
+        page_token = resp.get("nextPageToken")
+        if not page_token or len(ids) >= max_results:
+            break
+    return ids
+
+
+def get_headers(service, msg_id: str) -> dict[str, str]:
+    msg = service.users().messages().get(
+        userId="me", id=msg_id, format="metadata",
+        metadataHeaders=["From", "To", "Cc", "Bcc", "Subject", "List-Unsubscribe", "Precedence"],
+    ).execute()
+    headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
+    headers["_labels"] = msg.get("labelIds", [])
+    return headers
+
+
+def get_full_message(service, msg_id: str) -> tuple[dict[str, str], str]:
+    msg = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
+    headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
+    headers["_labels"] = msg.get("labelIds", [])
+    return headers, msg.get("snippet", "")
+
+
+def extract_email(raw: str) -> str:
+    m = re.search(r"[\w.+\-]+@[\w.\-]+", raw or "")
+    return m.group(0).lower() if m else ""
+
+
+def apply_label(service, msg_id: str, label_id: str, archive: bool = False) -> None:
+    body = {"addLabelIds": [label_id], "removeLabelIds": []}
+    if archive:
+        body = {"addLabelIds": [label_id], "removeLabelIds": ["INBOX"]}
+    service.users().messages().modify(userId="me", id=msg_id, body=body).execute()
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers (used by both onboarding and ongoing)
+# ---------------------------------------------------------------------------
+
+def _collect_bidirectional(service, cutoff_date: str) -> set[str]:
+    """Return email addresses that appear in both sent-to and received-from since cutoff."""
+    sent_ids = list_messages(service, f"in:sent after:{cutoff_date}")
+    sent_to: set[str] = set()
+    for msg_id in sent_ids:
+        try:
+            h = get_headers(service, msg_id)
+            for field in ["to", "cc", "bcc"]:
+                for addr in h.get(field, "").split(","):
+                    e = extract_email(addr)
+                    if e:
+                        sent_to.add(e)
+        except HttpError:
+            pass
+
+    recv_ids = list_messages(service, f"in:anywhere -in:sent after:{cutoff_date}")
+    recv_from: set[str] = set()
+    for msg_id in recv_ids:
+        try:
+            h = get_headers(service, msg_id)
+            e = extract_email(h.get("from", ""))
+            if e:
+                recv_from.add(e)
+        except HttpError:
+            pass
+
+    return sent_to & recv_from
+
+
+def _scan_vaporize(service, acct: dict) -> None:
+    """Add senders found in Zz. Vaporize to the blocklist."""
+    ids = list_messages(service, "label:Zz. Vaporize")
+    blocklist = set(acct["blocklist"])
+    whitelist = set(acct["whitelist"])
+    added = 0
+    for msg_id in ids:
+        try:
+            h = get_headers(service, msg_id)
+            e = extract_email(h.get("from", ""))
+            if e and e not in blocklist:
+                blocklist.add(e)
+                whitelist.discard(e)
+                added += 1
+        except HttpError:
+            pass
+    if added:
+        acct["blocklist"] = sorted(blocklist)
+        acct["whitelist"] = sorted(whitelist)
+        log.info(f"Vaporize scan: added {added} senders to blocklist")
+
+
+def _triage(service, label_ids: dict, acct: dict, query: str = "in:inbox is:unread") -> None:
+    """Apply cascading sort rules to messages matching query."""
+    whitelist = set(acct["whitelist"])
+    blocklist = set(acct["blocklist"])
+    ids = list_messages(service, query)
+    counts = {label: 0 for label in LABELS}
+
+    for msg_id in ids:
+        try:
+            headers, snippet = get_full_message(service, msg_id)
+            sender = extract_email(headers.get("from", ""))
+            subject = headers.get("subject", "")
+
+            if sender in blocklist:
+                apply_label(service, msg_id, label_ids["Zz. Vaporize"], archive=True)
+                counts["Zz. Vaporize"] += 1
+                continue
+
+            if sender in whitelist:
+                continue
+
+            if RECEIPT_RE.search(subject) or RECEIPT_RE.search(snippet):
+                apply_label(service, msg_id, label_ids["Zz. Finances"])
+                counts["Zz. Finances"] += 1
+                continue
+
+            has_unsub_header = bool(headers.get("list-unsubscribe"))
+            has_bulk = headers.get("precedence", "").lower() == "bulk"
+            has_unsub_body = "unsubscribe" in snippet.lower()
+            if has_unsub_header or has_bulk or has_unsub_body:
+                apply_label(service, msg_id, label_ids["Zz. News"])
+                counts["Zz. News"] += 1
+                continue
+
+            apply_label(service, msg_id, label_ids["Zz. Later"])
+            counts["Zz. Later"] += 1
+
+        except HttpError as e:
+            log.warning(f"Skipping message {msg_id}: {e}")
+
+    log.info(f"Triage complete: {counts}")
+
+
+def _detect_manual_rescues(service, label_ids: dict, acct: dict) -> None:
+    """If a message is in inbox AND has a Zz.* label, user moved it back manually — whitelist sender."""
+    whitelist = set(acct["whitelist"])
+    blocklist = set(acct["blocklist"])
+    rescued = 0
+    zz_label_ids = set(label_ids.values())
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y/%m/%d")
+    for msg_id in list_messages(service, f"in:inbox after:{cutoff}"):
+        try:
+            h = get_headers(service, msg_id)
+            msg_labels = set(h.get("_labels", []))
+            sender = extract_email(h.get("from", ""))
+            if sender and msg_labels & zz_label_ids and sender not in whitelist:
+                whitelist.add(sender)
+                blocklist.discard(sender)
+                rescued += 1
+        except HttpError:
+            pass
+    if rescued:
+        acct["whitelist"] = sorted(whitelist)
+        acct["blocklist"] = sorted(blocklist)
+        log.info(f"Manual rescues: whitelisted {rescued} senders")
+
+
+def _archive_labeled_inbox(service, label_ids: dict) -> None:
+    """Remove INBOX from any message that already has a Zz.* label — keeps label and unread status."""
+    archived = 0
+    for label_name, label_id in label_ids.items():
+        for msg_id in list_messages(service, f"in:inbox label:{label_name}"):
+            try:
+                service.users().messages().modify(
+                    userId="me", id=msg_id, body={"removeLabelIds": ["INBOX"]}
+                ).execute()
+                archived += 1
+            except HttpError:
+                pass
+    if archived:
+        log.info(f"Archived {archived} already-labeled messages out of inbox")
+
+
+def _mark_spam_read(service) -> None:
+    ids = list_messages(service, "in:spam is:unread")
+    if not ids:
+        return
+    for msg_id in ids:
+        try:
+            service.users().messages().modify(
+                userId="me", id=msg_id, body={"removeLabelIds": ["UNREAD"]}
+            ).execute()
+        except HttpError:
+            pass
+    log.info(f"Marked {len(ids)} spam messages as read")
+
+
+# ---------------------------------------------------------------------------
+# Onboarding sequence (runs once per account)
+# ---------------------------------------------------------------------------
+
+def onboard(service, label_ids: dict, acct: dict) -> None:
+    log.info("Onboarding: starting first-time setup")
+
+    # Seed whitelist from full 90-day history
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=ONBOARDING_HISTORY_DAYS)).strftime("%Y/%m/%d")
+    bidirectional = _collect_bidirectional(service, cutoff)
+    whitelist = set(acct["whitelist"])
+    new_addrs = bidirectional - whitelist
+    if new_addrs:
+        acct["whitelist"] = sorted(whitelist | new_addrs)
+        log.info(f"Onboarding: seeded whitelist with {len(new_addrs)} contacts")
+
+    # Scan vaporize folder for any existing manual blocks
+    _scan_vaporize(service, acct)
+
+    # Bulk triage entire inbox (read and unread)
+    _triage(service, label_ids, acct, query="in:inbox")
+
+    # Archive any already-labeled messages still sitting in inbox
+    _archive_labeled_inbox(service, label_ids)
+
+    # Mark all spam read
+    _mark_spam_read(service)
+
+    acct["onboarded"] = True
+    log.info("Onboarding complete")
+
+
+# ---------------------------------------------------------------------------
+# Ongoing sequence (every run after onboarding)
+# ---------------------------------------------------------------------------
+
+def ongoing(service, label_ids: dict, acct: dict) -> None:
+    # Incremental whitelist sync — only look at recent sent mail
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=INCREMENTAL_HOURS)).strftime("%Y/%m/%d")
+    bidirectional = _collect_bidirectional(service, cutoff)
+    whitelist = set(acct["whitelist"])
+    new_addrs = bidirectional - whitelist
+    if new_addrs:
+        acct["whitelist"] = sorted(whitelist | new_addrs)
+        log.info(f"Whitelist: added {len(new_addrs)} new contacts")
+
+    # Detect manual rescues: inbox messages with a Zz.* label = user moved them back
+    _detect_manual_rescues(service, label_ids, acct)
+
+    # Vaporize scan, spam cleanup, triage
+    _scan_vaporize(service, acct)
+    _mark_spam_read(service)
+    _triage(service, label_ids, acct, query="in:inbox is:unread")
+
+
+# ---------------------------------------------------------------------------
+# Per-account entry point
+# ---------------------------------------------------------------------------
+
+def run_account(email: str, token_json: str, state: dict) -> bool:
+    """Process one account. Returns True on success, False if it failed."""
+    log.info(f"--- Processing {email} ---")
+    try:
+        service = build_service(token_json)
+        label_ids = ensure_labels(service)
+        acct = account_state(state, email)
+
+        if not acct.get("onboarded"):
+            onboard(service, label_ids, acct)
+        else:
+            ongoing(service, label_ids, acct)
+        return True
+
+    except Exception as e:
+        log.error(f"Failed to process {email}: {type(e).__name__}: {e}")
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main():
+    state = load_state()
+
+    accounts = []
+    i = 1
+    while True:
+        val = os.environ.get(f"GMAIL_ACCOUNT_{i}")
+        if not val:
+            break
+        email, _, token_json = val.partition(":")
+        if email and token_json:
+            accounts.append((email.strip(), token_json.strip()))
+        i += 1
+
+    if not accounts:
+        log.error("No accounts configured. Set GMAIL_ACCOUNT_1, GMAIL_ACCOUNT_2, ... env vars.")
+        sys.exit(1)
+
+    results = [run_account(email, token_json, state) for email, token_json in accounts]
+
+    save_state(state)
+    if not all(results):
+        log.error("One or more accounts failed. See log above.")
+        sys.exit(1)
+    log.info("Done.")
+
+
+if __name__ == "__main__":
+    main()

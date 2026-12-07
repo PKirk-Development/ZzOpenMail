@@ -1,0 +1,37 @@
+# Contributing to ZzMail
+
+Thanks for wanting to help. ZzMail is intentionally small, so a good change is easy to read and easy to review.
+
+## Getting started
+
+1. Fork the repository and clone your fork.
+2. Create a virtual environment and install the dependencies:
+
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+3. Make your change on a branch and open a pull request describing what it does and why.
+
+## Ground rules
+
+- **Never test against a mailbox you care about.** Use a throwaway Gmail account and a separate test repository. The script changes labels, archives mail, and commits `state.json`.
+- **Never commit secrets or personal data.** That includes tokens, client secrets, and real `state.json` contents.
+- Keep the script dependency light. Think twice before adding a package.
+- Keep behavior safe by default: no sending mail, no permanent deletion, no broader OAuth scopes without a strong reason and a README update.
+- Update the README when behavior or setup changes.
+
+## Good first ideas
+
+- Archive messages when they are labeled, so the rescue detection no longer mistakes freshly labeled mail for a manual rescue (see the README's known limitations).
+- Add unit tests for `extract_email`, the triage rules, and the whitelist logic by mocking the Gmail service.
+- Make labels and the receipt pattern configurable from a file instead of constants.
+- Support more than five accounts in the workflow without editing the `env` block.
+- Add a dry run mode that logs what would change without modifying anything.
+- Skip the `state.json` commit when nothing changed.
+
+## License
+
+By contributing you agree that your contribution is released into the public domain under the project's [Unlicense](LICENSE).

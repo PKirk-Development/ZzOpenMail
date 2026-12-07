@@ -1,0 +1,42 @@
+name: ZzMail Filter
+
+on:
+  schedule:
+    - cron: "0 * * * *"   # every hour
+  workflow_dispatch:        # allow manual trigger from Actions tab
+
+# Least privilege: the job only needs to commit state.json.
+permissions:
+  contents: write
+
+# Never let two runs race on state.json.
+concurrency:
+  group: zzmail
+  cancel-in-progress: false
+
+jobs:
+  filter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run ZzMail
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GMAIL_ACCOUNT_1: ${{ secrets.GMAIL_ACCOUNT_1 }}
+          GMAIL_ACCOUNT_2: ${{ secrets.GMAIL_ACCOUNT_2 }}
+          GMAIL_ACCOUNT_3: ${{ secrets.GMAIL_ACCOUNT_3 }}
+          GMAIL_ACCOUNT_4: ${{ secrets.GMAIL_ACCOUNT_4 }}
+          GMAIL_ACCOUNT_5: ${{ secrets.GMAIL_ACCOUNT_5 }}
+        run: python filter.py
