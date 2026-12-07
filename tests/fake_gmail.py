@@ -38,6 +38,13 @@ class FakeGmail:
     def labels_of(self, msg_id):
         return set(self._msgs[msg_id]["labels"])
 
+    def snapshot(self):
+        """A comparable copy of all mailbox state, for 'nothing changed' assertions."""
+        return (
+            {i: (m["from"], frozenset(m["labels"])) for i, m in self._msgs.items()},
+            dict(self._labels),
+        )
+
     def label_names(self):
         return set(self._labels)
 

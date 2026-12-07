@@ -6,6 +6,7 @@ Two-phase design per account:
   Ongoing (every run):    incremental sent scan (last 2hrs), rescue/vaporize/spam/triage
 """
 
+import argparse
 import base64
 import json
 import logging
@@ -40,6 +41,16 @@ ONBOARDING_HISTORY_DAYS = 90
 INCREMENTAL_HOURS = 2
 HTTP_TIMEOUT_SECONDS = 30
 
+# Dry run: read everything, log what would change, modify nothing.
+# Enabled by --dry-run or by setting ZZMAIL_DRY_RUN=1.
+DRY_RUN = False
+_dry_run_changes = 0
+LOCAL_STATE_PATH = "state.json"
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
 
 # ---------------------------------------------------------------------------
 # State via GitHub API
@@ -56,9 +67,18 @@ def _state_url():
 
 
 def load_state() -> dict:
+    if DRY_RUN and not os.environ.get("GITHUB_TOKEN"):
+        # Local dry run with no GitHub token: read state.json from disk, read only.
+        if os.path.exists(LOCAL_STATE_PATH):
+            with open(LOCAL_STATE_PATH, encoding="utf-8") as f:
+                content = json.load(f)
+            content["_sha"] = None
+            log.info(f"[DRY RUN] loaded {LOCAL_STATE_PATH} from disk")
+            return content
+        return {"accounts": {}, "_sha": None}
     resp = requests.get(_state_url(), headers=_gh_headers(), timeout=HTTP_TIMEOUT_SECONDS)
     if resp.status_code == 404:
-        log.info("state.json not found — starting fresh")
+        log.info("state.json not found - starting fresh")
         return {"accounts": {}, "_sha": None}
     resp.raise_for_status()
     data = resp.json()
@@ -68,6 +88,9 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
+    if DRY_RUN:
+        log.info("[DRY RUN] state.json not saved")
+        return
     sha = state.pop("_sha", None)
     payload = {
         "message": f"ZzMail: update state {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
@@ -103,7 +126,7 @@ def build_service(token_json: str):
 
 def ensure_labels(service) -> dict[str, str]:
     """Return {label_name: label_id}, creating any missing labels.
-    Always fetches live Gmail state — never creates duplicates."""
+    Always fetches live Gmail state - never creates duplicates."""
     existing = {
         l["name"]: l["id"]
         for l in service.users().labels().list(userId="me").execute().get("labels", [])
@@ -112,6 +135,9 @@ def ensure_labels(service) -> dict[str, str]:
     for name in LABELS:
         if name in existing:
             label_ids[name] = existing[name]
+        elif DRY_RUN:
+            label_ids[name] = f"DRYRUN_{name}"
+            log.info(f"[DRY RUN] would create label: {name}")
         else:
             created = service.users().labels().create(
                 userId="me",
@@ -159,11 +185,22 @@ def extract_email(raw: str) -> str:
     return m.group(0).lower() if m else ""
 
 
+def _modify(service, msg_id: str, body: dict) -> None:
+    """The only place that changes a message. Honors dry run.
+    Logs message ids only, never senders or subjects, because Actions logs can be public."""
+    global _dry_run_changes
+    if DRY_RUN:
+        _dry_run_changes += 1
+        log.info(f"[DRY RUN] would modify message {msg_id}: {body}")
+        return
+    service.users().messages().modify(userId="me", id=msg_id, body=body).execute()
+
+
 def apply_label(service, msg_id: str, label_id: str, archive: bool = False) -> None:
     body = {"addLabelIds": [label_id], "removeLabelIds": []}
     if archive:
         body = {"addLabelIds": [label_id], "removeLabelIds": ["INBOX"]}
-    service.users().messages().modify(userId="me", id=msg_id, body=body).execute()
+    _modify(service, msg_id, body)
 
 
 # ---------------------------------------------------------------------------
@@ -268,7 +305,7 @@ def _triage(service, label_ids: dict, acct: dict, query: str = "in:inbox is:unre
 
 
 def _detect_manual_rescues(service, label_ids: dict, acct: dict) -> None:
-    """If a message is in inbox AND has a Zz.* label, user moved it back manually — whitelist sender."""
+    """If a message is in inbox AND has a Zz.* label, user moved it back manually - whitelist sender."""
     whitelist = set(acct["whitelist"])
     blocklist = set(acct["blocklist"])
     rescued = 0
@@ -292,14 +329,12 @@ def _detect_manual_rescues(service, label_ids: dict, acct: dict) -> None:
 
 
 def _archive_labeled_inbox(service, label_ids: dict) -> None:
-    """Remove INBOX from any message that already has a Zz.* label — keeps label and unread status."""
+    """Remove INBOX from any message that already has a Zz.* label - keeps label and unread status."""
     archived = 0
     for label_name, label_id in label_ids.items():
         for msg_id in list_messages(service, f"in:inbox label:{label_name}"):
             try:
-                service.users().messages().modify(
-                    userId="me", id=msg_id, body={"removeLabelIds": ["INBOX"]}
-                ).execute()
+                _modify(service, msg_id, {"removeLabelIds": ["INBOX"]})
                 archived += 1
             except HttpError:
                 pass
@@ -313,9 +348,7 @@ def _mark_spam_read(service) -> None:
         return
     for msg_id in ids:
         try:
-            service.users().messages().modify(
-                userId="me", id=msg_id, body={"removeLabelIds": ["UNREAD"]}
-            ).execute()
+            _modify(service, msg_id, {"removeLabelIds": ["UNREAD"]})
         except HttpError:
             pass
     log.info(f"Marked {len(ids)} spam messages as read")
@@ -358,7 +391,7 @@ def onboard(service, label_ids: dict, acct: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def ongoing(service, label_ids: dict, acct: dict) -> None:
-    # Incremental whitelist sync — only look at recent sent mail
+    # Incremental whitelist sync - only look at recent sent mail
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=INCREMENTAL_HOURS)).strftime("%Y/%m/%d")
     bidirectional = _collect_bidirectional(service, cutoff)
     whitelist = set(acct["whitelist"])
@@ -404,6 +437,15 @@ def run_account(email: str, token_json: str, state: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 def main():
+    global DRY_RUN
+    parser = argparse.ArgumentParser(description="ZzMail Gmail organizer")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="read mail and log what would change, but modify nothing")
+    args = parser.parse_args()
+    DRY_RUN = args.dry_run or _env_flag("ZZMAIL_DRY_RUN")
+    if DRY_RUN:
+        log.info("[DRY RUN] enabled: no mail, labels, or state will be changed")
+
     state = load_state()
 
     accounts = []
@@ -424,6 +466,8 @@ def main():
     results = [run_account(email, token_json, state) for email, token_json in accounts]
 
     save_state(state)
+    if DRY_RUN:
+        log.info(f"[DRY RUN] complete: {_dry_run_changes} message changes would be made")
     if not all(results):
         log.error("One or more accounts failed. See log above.")
         sys.exit(1)

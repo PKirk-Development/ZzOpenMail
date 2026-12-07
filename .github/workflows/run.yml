@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 * * * *"   # every hour
   workflow_dispatch:        # allow manual trigger from Actions tab
+    inputs:
+      dry_run:
+        description: "Dry run: log what would change, modify nothing"
+        type: boolean
+        default: false
 
 # Least privilege: the job only needs to commit state.json.
 permissions:
@@ -34,6 +39,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          ZZMAIL_DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           GMAIL_ACCOUNT_1: ${{ secrets.GMAIL_ACCOUNT_1 }}
           GMAIL_ACCOUNT_2: ${{ secrets.GMAIL_ACCOUNT_2 }}
           GMAIL_ACCOUNT_3: ${{ secrets.GMAIL_ACCOUNT_3 }}

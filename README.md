@@ -110,9 +110,32 @@ You teach ZzMail by moving mail in Gmail.
 - **Block a sender:** move one of their messages into `Zz. Vaporize`. On the next run that sender is blocked and all of their future mail is archived under that label.
 - **Rescue a sender:** move one of their messages from a `Zz.` label back into your inbox. On the next run they are whitelisted and unblocked.
 - **Run right now:** use **Run workflow** in the Actions tab.
+- **Preview without changing anything:** see [Dry run](#dry-run).
 - **Edit the lists by hand:** change `state.json` and commit. Keep the JSON valid.
 - **Pause everything:** disable the workflow in the Actions tab.
 - **Re-run onboarding for an account:** set its `onboarded` value to `false` in `state.json`. This sorts the whole inbox again, so do it deliberately.
+
+## Dry run
+
+A dry run reads your mailbox and logs what ZzMail would do, but changes nothing. It never creates labels, labels or archives mail, marks spam read, or saves `state.json`. Use it before the first real run, after editing the sorting rules, or whenever you are curious.
+
+**In GitHub Actions:** open **Actions, ZzMail Filter, Run workflow**, tick **Dry run**, and run it. Read the log for lines starting with `[DRY RUN]`. The last line reports how many message changes would have been made. The hourly schedule is never a dry run.
+
+**On your own computer:**
+
+```bash
+python filter.py --dry-run
+# or
+ZZMAIL_DRY_RUN=1 python filter.py
+```
+
+Without a `GITHUB_TOKEN`, a local dry run reads `state.json` from disk instead of GitHub. You still need `GMAIL_ACCOUNT_1` and friends set.
+
+Things to know:
+
+- Logs list message IDs and label changes only, never senders or subjects, because Actions logs on a public repository are public.
+- A dry run simulates the whitelist and blocklist in memory for that run only. Because no labels are really applied, it cannot show what a second run would do after your changes.
+- On a brand new account, a dry run lists every inbox message that onboarding would move.
 
 ## How it works
 
@@ -169,6 +192,7 @@ There are no config files. Behavior is set by constants at the top of `filter.py
 | `ONBOARDING_HISTORY_DAYS` | `90` | Lookback for the first whitelist seed. |
 | `INCREMENTAL_HOURS` | `2` | Lookback for ongoing whitelist updates. |
 | `HTTP_TIMEOUT_SECONDS` | `30` | Timeout for GitHub API calls. |
+| `ZZMAIL_DRY_RUN` (env) | unset | Set to `1` for a dry run. Same as `--dry-run`. |
 
 If you rename a label, also update the label names used directly inside `_triage`.
 

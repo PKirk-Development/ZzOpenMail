@@ -272,5 +272,175 @@ class TestRunAccount(unittest.TestCase):
         self.assertTrue(state["accounts"]["a@example.com"]["onboarded"])
 
 
+class DryRunBase(unittest.TestCase):
+    def setUp(self):
+        self._orig = (zz.DRY_RUN, zz._dry_run_changes)
+        zz.DRY_RUN = True
+        zz._dry_run_changes = 0
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        zz.DRY_RUN, zz._dry_run_changes = self._orig
+
+
+class TestDryRun(DryRunBase):
+    def seed(self, g):
+        g.add_message(ME, labels=("SENT",), to="friend@example.com")
+        g.add_message("friend@example.com", labels=("INBOX",))
+        g.add_message("news@example.com", extra_headers={"List-Unsubscribe": "<x>"})
+        g.add_message("shop@example.com", subject="Your receipt")
+        g.add_message("stranger@example.com")
+        g.add_message("junk@example.com", labels=("SPAM", "UNREAD"))
+
+    def test_ensure_labels_creates_nothing(self):
+        g = FakeGmail()
+        ids = zz.ensure_labels(g)
+        self.assertEqual(g.label_names(), set())
+        self.assertEqual(set(ids), set(zz.LABELS))
+
+    def test_ensure_labels_reuses_existing_ones(self):
+        g = FakeGmail()
+        real = g.add_label("Zz. News")
+        ids = zz.ensure_labels(g)
+        self.assertEqual(ids["Zz. News"], real)
+        self.assertEqual(g.label_names(), {"Zz. News"})
+
+    def test_onboarding_changes_nothing_but_counts_what_it_would_do(self):
+        g = FakeGmail()
+        self.seed(g)
+        before = g.snapshot()
+        acct = fresh_acct()
+        zz.onboard(g, zz.ensure_labels(g), acct)
+        self.assertEqual(g.snapshot(), before)
+        self.assertEqual(g.modify_calls, 0)
+        self.assertGreater(zz._dry_run_changes, 0)
+
+    def test_ongoing_changes_nothing(self):
+        g = FakeGmail()
+        self.seed(g)
+        before = g.snapshot()
+        zz.ongoing(g, zz.ensure_labels(g), fresh_acct(onboarded=True))
+        self.assertEqual(g.snapshot(), before)
+        self.assertEqual(g.modify_calls, 0)
+
+    def test_dry_run_reports_the_same_changes_a_real_run_makes(self):
+        real, dry = FakeGmail(), FakeGmail()
+        self.seed(real)
+        self.seed(dry)
+        zz.DRY_RUN = False
+        zz.ongoing(real, zz.ensure_labels(real), fresh_acct(onboarded=True))
+        zz.DRY_RUN = True
+        zz._dry_run_changes = 0
+        zz.ongoing(dry, zz.ensure_labels(dry), fresh_acct(onboarded=True))
+        self.assertEqual(zz._dry_run_changes, real.modify_calls)
+
+    def test_log_never_contains_sender_or_subject(self):
+        g = FakeGmail()
+        g.add_message("secret.person@example.com", subject="Private subject line")
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, logging.CRITICAL)
+        with self.assertLogs("zzmail", level="INFO") as cm:
+            zz.ongoing(g, zz.ensure_labels(g), fresh_acct(onboarded=True))
+        text = "\n".join(cm.output)
+        self.assertIn("[DRY RUN]", text)
+        self.assertNotIn("secret.person", text)
+        self.assertNotIn("Private subject", text)
+
+    def test_save_state_makes_no_network_call(self):
+        from unittest import mock
+        with mock.patch.object(zz.requests, "put") as put:
+            zz.save_state({"accounts": {}, "_sha": "abc"})
+        put.assert_not_called()
+
+    def test_load_state_reads_local_file_without_token(self):
+        import json
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            with open(path, "w") as f:
+                json.dump({"accounts": {"a@example.com": {"onboarded": True}}}, f)
+            env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(zz, "LOCAL_STATE_PATH", path), \
+                    mock.patch.object(zz.requests, "get") as get:
+                state = zz.load_state()
+            get.assert_not_called()
+            self.assertTrue(state["accounts"]["a@example.com"]["onboarded"])
+
+    def test_load_state_missing_local_file_starts_fresh(self):
+        from unittest import mock
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(zz, "LOCAL_STATE_PATH", "/nonexistent/state.json"):
+            self.assertEqual(zz.load_state()["accounts"], {})
+
+
+class TestRealRunStillWrites(unittest.TestCase):
+    def test_non_dry_run_modifies_and_creates_labels(self):
+        self.assertFalse(zz.DRY_RUN)
+        g = FakeGmail()
+        m = g.add_message("stranger@example.com")
+        zz.ongoing(g, zz.ensure_labels(g), fresh_acct(onboarded=True))
+        self.assertEqual(g.label_names(), set(zz.LABELS))
+        self.assertNotIn("INBOX", g.labels_of(m))
+
+
+class TestEnvFlag(unittest.TestCase):
+    def test_truthy_and_falsy_values(self):
+        from unittest import mock
+        for val, expected in [("1", True), ("true", True), ("TRUE", True), (" yes ", True),
+                              ("", False), ("0", False), ("false", False), ("no", False)]:
+            with mock.patch.dict(os.environ, {"ZZMAIL_DRY_RUN": val}):
+                self.assertEqual(zz._env_flag("ZZMAIL_DRY_RUN"), expected, val)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(zz._env_flag("ZZMAIL_DRY_RUN"))
+
+
+class TestMainDryRun(unittest.TestCase):
+    def tearDown(self):
+        zz.DRY_RUN = False
+        zz._dry_run_changes = 0
+
+    def _run_main(self, argv, env_extra=None):
+        from unittest import mock
+        g = FakeGmail()
+        g.add_message("stranger@example.com")
+        env = {"GMAIL_ACCOUNT_1": 'a@example.com:{"x": 1}', "GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r"}
+        env.update(env_extra or {})
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "argv", ["filter.py"] + argv), \
+                mock.patch.object(zz, "build_service", return_value=g), \
+                mock.patch.object(zz, "load_state", return_value={"accounts": {}, "_sha": None}), \
+                mock.patch.object(zz.requests, "put") as put:
+            zz.main()
+        return g, put
+
+    def test_flag_enables_dry_run(self):
+        g, put = self._run_main(["--dry-run"])
+        self.assertEqual(g.modify_calls, 0)
+        self.assertEqual(g.label_names(), set())
+        put.assert_not_called()
+
+    def test_env_var_enables_dry_run(self):
+        g, put = self._run_main([], {"ZZMAIL_DRY_RUN": "1"})
+        self.assertEqual(g.modify_calls, 0)
+        put.assert_not_called()
+
+    def test_default_is_a_real_run(self):
+        from unittest import mock
+        g = FakeGmail()
+        g.add_message("stranger@example.com")
+        env = {"GMAIL_ACCOUNT_1": 'a@example.com:{"x": 1}', "GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "argv", ["filter.py"]), \
+                mock.patch.object(zz, "build_service", return_value=g), \
+                mock.patch.object(zz, "load_state", return_value={"accounts": {}, "_sha": None}), \
+                mock.patch.object(zz, "save_state") as save:
+            zz.main()
+        self.assertGreater(g.modify_calls, 0)
+        save.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
