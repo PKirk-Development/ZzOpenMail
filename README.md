@@ -164,7 +164,7 @@ The sender is the lowercased address from the `From` header. Ongoing runs only l
 
 **Onboarding (first run per account):** create labels, seed the whitelist from 90 days of two way contacts, import existing `Zz. Vaporize` senders as blocks, sort the whole inbox, archive already labeled inbox mail, mark spam read.
 
-**Ongoing (every later run):** add new two way contacts to the whitelist (using only mail since the previous run, tracked by `last_scan` in `state.json`, with a 10 minute overlap), detect manual rescues, import new `Zz. Vaporize` senders, mark spam read, sort unread inbox mail.
+**Ongoing (every later run):** add new two way contacts to the whitelist (using mail since the previous run, tracked by `last_scan` in `state.json`, with a 10 minute overlap; any address seen on only one side gets one quick search for the other side over the last 90 days, so a letter you sent on Monday and a reply on Thursday still count as a friendship), detect manual rescues, import new `Zz. Vaporize` senders, mark spam read, sort unread inbox mail.
 
 **State file format:**
 
@@ -228,7 +228,6 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 These are open invitations to improve things.
 
-- **Friendships that span runs can be missed.** The whitelist is built from mail since the previous run. If you email someone on Monday and they first reply on Thursday, the two halves are never seen in the same window, so they are not added automatically. Rescuing one of their messages from a `Zz.` label still whitelists them.
 - **Lists only grow.** Nothing ages out of the whitelist or blocklist automatically.
 - **Exact address matching.** Two addresses from the same company are separate senders.
 - **Snippet based keywords.** Only Gmail's short preview is checked.

@@ -213,8 +213,9 @@ def apply_label(service, msg_id: str, label_id: str, archive: bool = False) -> N
 # Shared helpers (used by both onboarding and ongoing)
 # ---------------------------------------------------------------------------
 
-def _collect_bidirectional(service, after, min_ms: int = 0) -> set[str]:
-    """Return email addresses that appear in both sent-to and received-from since `after`.
+def _collect_recent(service, after, min_ms: int = 0) -> tuple[set[str], set[str]]:
+    """Return (sent_to, recv_from): addresses you wrote to, and addresses that wrote to you,
+    since `after`.
 
     `after` is whatever Gmail's after: operator accepts: a YYYY/MM/DD date or Unix seconds.
     `min_ms` is an optional exact cutoff (message time in milliseconds) checked on our side,
@@ -247,7 +248,47 @@ def _collect_bidirectional(service, after, min_ms: int = 0) -> set[str]:
         except HttpError:
             pass
 
+    return sent_to, recv_from
+
+
+def _collect_bidirectional(service, after, min_ms: int = 0) -> set[str]:
+    """Addresses that appear on both sides (sent-to and received-from) since `after`."""
+    sent_to, recv_from = _collect_recent(service, after, min_ms)
     return sent_to & recv_from
+
+
+def _date_ago(days: int) -> str:
+    """A YYYY/MM/DD string `days` ago, in the form Gmail's after: operator accepts."""
+    return datetime.fromtimestamp(time.time() - days * 86400, timezone.utc).strftime("%Y/%m/%d")
+
+
+def _exists(service, query: str) -> bool:
+    try:
+        return bool(list_messages(service, query, max_results=1))
+    except HttpError:
+        return False
+
+
+def _complete_half_friendships(service, sent_to: set[str], recv_from: set[str], skip: set[str]) -> set[str]:
+    """Find friendships whose two halves fell in different runs.
+
+    An address seen on only one side recently (you wrote to them, or they wrote to you) is
+    checked for the other direction over the last ONBOARDING_HISTORY_DAYS days, with one
+    small targeted search each. Addresses in `skip` (already whitelisted or blocked) are
+    not checked."""
+    since = _date_ago(ONBOARDING_HISTORY_DAYS)
+    found: set[str] = set()
+    for addr in sorted(((sent_to | recv_from) - (sent_to & recv_from)) - skip):
+        if addr in sent_to:
+            # You wrote to them recently. Did they ever write to you?
+            confirmed = _exists(service, f'in:anywhere -in:sent from:"{addr}" after:{since}')
+        else:
+            # They wrote to you recently. Did you ever write to them?
+            confirmed = _exists(
+                service, f'in:sent (to:"{addr}" OR cc:"{addr}" OR bcc:"{addr}") after:{since}')
+        if confirmed:
+            found.add(addr)
+    return found
 
 
 def _scan_vaporize(service, acct: dict) -> None:
@@ -377,7 +418,7 @@ def onboard(service, label_ids: dict, acct: dict) -> None:
     started = int(time.time())
 
     # Seed whitelist from full 90-day history
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=ONBOARDING_HISTORY_DAYS)).strftime("%Y/%m/%d")
+    cutoff = _date_ago(ONBOARDING_HISTORY_DAYS)
     bidirectional = _collect_bidirectional(service, cutoff)
     whitelist = set(acct["whitelist"])
     new_addrs = bidirectional - whitelist
@@ -412,9 +453,16 @@ def ongoing(service, label_ids: dict, acct: dict) -> None:
     started = int(time.time())
     since = acct.get("last_scan") or started - FALLBACK_LOOKBACK_HOURS * 3600
     after = max(0, int(since) - SCAN_OVERLAP_SECONDS)
-    bidirectional = _collect_bidirectional(service, after, min_ms=after * 1000)
+    sent_to, recv_from = _collect_recent(service, after, min_ms=after * 1000)
     whitelist = set(acct["whitelist"])
-    new_addrs = bidirectional - whitelist
+    blocklist = set(acct["blocklist"])
+    bidirectional = sent_to & recv_from
+    # Friendships whose two halves landed in different runs (you wrote Monday, they replied
+    # Thursday): look back for the missing half of every one-sided address.
+    split = _complete_half_friendships(service, sent_to, recv_from, skip=whitelist | blocklist)
+    if split:
+        log.info(f"Whitelist: {len(split)} contacts completed from earlier mail")
+    new_addrs = (bidirectional | split) - whitelist
     if new_addrs:
         acct["whitelist"] = sorted(whitelist | new_addrs)
         log.info(f"Whitelist: added {len(new_addrs)} new contacts")

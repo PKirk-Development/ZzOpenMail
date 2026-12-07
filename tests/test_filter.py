@@ -360,6 +360,113 @@ class TestIncrementalScan(Base):
         self.assertEqual(acct["whitelist"], ["oldfriend@example.com"])
 
 
+class TestSplitFriendships(Base):
+    """You write on Monday, they reply on Thursday: the halves land in different runs."""
+
+    LAST = NOW - 2 * HOUR          # previous run
+    LONG_AGO = NOW - 5 * 24 * HOUR # 5 days ago, long before the previous run
+
+    def run_ongoing(self, acct):
+        from unittest import mock
+        with mock.patch.object(zz.time, "time", return_value=NOW):
+            zz.ongoing(self.g, self.label_ids, acct)
+
+    def acct(self, **kw):
+        return fresh_acct(onboarded=True, last_scan=self.LAST, **kw)
+
+    def test_old_sent_then_new_reply_is_whitelisted(self):
+        self.g.add_message(ME, labels=("SENT",), to="pal@example.com", ts=self.LONG_AGO)
+        self.g.add_message("pal@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        acct = self.acct()
+        self.run_ongoing(acct)
+        self.assertEqual(acct["whitelist"], ["pal@example.com"])
+
+    def test_old_reply_then_new_sent_is_whitelisted(self):
+        self.g.add_message("pal@example.com", labels=("INBOX",), ts=self.LONG_AGO)
+        self.g.add_message(ME, labels=("SENT",), to="Pal <pal@example.com>", ts=NOW - HOUR)
+        acct = self.acct()
+        self.run_ongoing(acct)
+        self.assertEqual(acct["whitelist"], ["pal@example.com"])
+
+    def test_earlier_cc_counts_as_writing_to_them(self):
+        self.g.add_message(ME, labels=("SENT",), to="other@example.com", cc="pal@example.com",
+                           ts=self.LONG_AGO)
+        self.g.add_message("pal@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        acct = self.acct()
+        self.run_ongoing(acct)
+        self.assertIn("pal@example.com", acct["whitelist"])
+
+    def test_one_way_mail_is_not_a_friendship(self):
+        self.g.add_message("newsletter@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        self.g.add_message(ME, labels=("SENT",), to="lonely@example.com", ts=NOW - HOUR)
+        acct = self.acct()
+        self.run_ongoing(acct)
+        self.assertEqual(acct["whitelist"], [])
+
+    def test_old_one_way_history_does_not_count_either(self):
+        # They wrote to you a long time ago and you never replied. A new message from them
+        # alone must not make them a friend.
+        self.g.add_message("them@example.com", labels=("INBOX",), ts=self.LONG_AGO)
+        self.g.add_message("them@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        acct = self.acct()
+        self.run_ongoing(acct)
+        self.assertEqual(acct["whitelist"], [])
+
+    def test_other_half_older_than_the_lookback_is_ignored(self):
+        too_old = NOW - (zz.ONBOARDING_HISTORY_DAYS + 30) * 24 * HOUR
+        self.g.add_message(ME, labels=("SENT",), to="pal@example.com", ts=too_old)
+        self.g.add_message("pal@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        acct = self.acct()
+        self.run_ongoing(acct)
+        self.assertEqual(acct["whitelist"], [])
+
+    def test_blocked_and_already_whitelisted_addresses_cost_no_searches(self):
+        from unittest import mock
+        self.g.add_message("blocked@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        self.g.add_message("known@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        acct = self.acct(blocklist=["blocked@example.com"], whitelist=["known@example.com"])
+        with mock.patch.object(zz.time, "time", return_value=NOW), \
+                mock.patch.object(zz, "_exists") as exists:
+            zz.ongoing(self.g, self.label_ids, acct)
+        exists.assert_not_called()
+
+    def test_searches_are_targeted_and_quoted(self):
+        from unittest import mock
+        self.g.add_message("pal+x@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        with mock.patch.object(zz.time, "time", return_value=NOW), \
+                mock.patch.object(zz, "_exists", return_value=False) as exists:
+            zz.ongoing(self.g, self.label_ids, self.acct())
+        queries = [c.args[1] for c in exists.call_args_list]
+        self.assertEqual(len(queries), 1)
+        self.assertIn('to:"pal+x@example.com"', queries[0])
+        self.assertTrue(queries[0].startswith("in:sent"))
+
+    def test_a_failed_search_is_not_fatal(self):
+        from unittest import mock
+        from googleapiclient.errors import HttpError
+        err = HttpError(mock.Mock(status=500), b"x")
+        with mock.patch.object(zz, "list_messages", side_effect=err):
+            self.assertFalse(zz._exists(self.g, "q"))
+
+    def test_both_halves_in_one_window_still_works_without_extra_searches(self):
+        from unittest import mock
+        self.g.add_message(ME, labels=("SENT",), to="pal@example.com", ts=NOW - HOUR)
+        self.g.add_message("pal@example.com", labels=("INBOX",), ts=NOW - HOUR)
+        acct = self.acct()
+        with mock.patch.object(zz.time, "time", return_value=NOW), \
+                mock.patch.object(zz, "_exists") as exists:
+            zz.ongoing(self.g, self.label_ids, acct)
+        self.assertEqual(acct["whitelist"], ["pal@example.com"])
+        exists.assert_not_called()
+
+    def test_split_friend_stays_in_inbox_afterwards(self):
+        self.g.add_message(ME, labels=("SENT",), to="pal@example.com", ts=self.LONG_AGO)
+        reply = self.g.add_message("pal@example.com", labels=("INBOX", "UNREAD"), ts=NOW - HOUR)
+        self.run_ongoing(self.acct())
+        # Whitelisting happens before triage, so the reply is left alone in the inbox.
+        self.assertEqual(self.g.labels_of(reply), {"INBOX", "UNREAD"})
+
+
 class DryRunBase(unittest.TestCase):
     def setUp(self):
         self._orig = (zz.DRY_RUN, zz._dry_run_changes)

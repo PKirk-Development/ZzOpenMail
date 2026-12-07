@@ -1,5 +1,6 @@
 """A tiny in-memory stand-in for the Gmail API client, just enough for ZzMail."""
 
+import calendar
 import re
 import time
 
@@ -55,12 +56,17 @@ class FakeGmail:
         return _Users(self)
 
     def search(self, q):
-        """Support only the query terms ZzMail uses. Only epoch after: filters are honored."""
+        """Support only the query terms ZzMail uses. after: dates and epochs, from:"x" and to:"x" are honored."""
         label_ids = {i: n for n, i in self._labels.items()}
         terms = re.findall(r"label:Zz\. \w+|-?in:\w+|is:unread", q)
         # after:<unix seconds> is honored. after:YYYY/MM/DD date filters are ignored.
         epoch = re.search(r"after:(\d{9,})\b", q)
         after_ts = int(epoch.group(1)) if epoch else None
+        day = re.search(r"after:(\d{4})/(\d{2})/(\d{2})", q)
+        if day:
+            after_ts = calendar.timegm((int(day.group(1)), int(day.group(2)), int(day.group(3)), 0, 0, 0))
+        from_addr = re.search(r'from:"([^"]+)"', q)
+        rcpt_addr = re.search(r'to:"([^"]+)"', q)
         out = []
         for msg_id, m in self._msgs.items():
             names = {label_ids.get(l, l) for l in m["labels"]}
@@ -76,6 +82,11 @@ class FakeGmail:
                     ok &= t[len("-in:"):].upper() not in m["labels"]
                 elif t.startswith("in:"):
                     ok &= t[len("in:"):].upper() in m["labels"]
+            if from_addr:
+                ok &= from_addr.group(1).lower() in m["from"].lower()
+            if rcpt_addr:
+                a = rcpt_addr.group(1).lower()
+                ok &= any(a in m[f].lower() for f in ("to", "cc", "bcc"))
             if ok:
                 out.append(msg_id)
         return out
