@@ -132,9 +132,9 @@ Each run loads `state.json`, processes every account, then saves `state.json` ba
 |-------|-----------|--------|
 | 1 | Sender is on the blocklist | Add `Zz. Vaporize` and archive |
 | 2 | Sender is on the whitelist | Leave it alone |
-| 3 | Subject or snippet matches `receipt\|order confirmation\|invoice\|your purchase\|transaction\|billing` | Add `Zz. Finances` |
-| 4 | Has a `List-Unsubscribe` header, `Precedence: bulk`, or "unsubscribe" in the snippet | Add `Zz. News` |
-| 5 | Anything else | Add `Zz. Later` |
+| 3 | Subject or snippet matches `receipt\|order confirmation\|invoice\|your purchase\|transaction\|billing` | Add `Zz. Finances` and archive |
+| 4 | Has a `List-Unsubscribe` header, `Precedence: bulk`, or "unsubscribe" in the snippet | Add `Zz. News` and archive |
+| 5 | Anything else | Add `Zz. Later` and archive |
 
 The sender is the lowercased address from the `From` header. Ongoing runs only look at unread inbox mail. Onboarding looks at the whole inbox.
 
@@ -201,7 +201,6 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 These are open invitations to improve things.
 
-- **Freshly labeled mail can be treated as a rescue.** Rules 3 to 5 label mail without archiving it. On the next run, the rescue check sees an inbox message with a `Zz.` label and whitelists the sender. This can make the whitelist grow with automated senders.
 - **The incremental window is really a day.** Gmail's `after:` search takes a date, not a time, so the 2 hour window is coarser than it looks.
 - **Lists only grow.** Nothing ages out of the whitelist or blocklist automatically.
 - **Exact address matching.** Two addresses from the same company are separate senders.

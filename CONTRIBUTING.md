@@ -25,7 +25,6 @@ Thanks for wanting to help. ZzMail is intentionally small, so a good change is e
 
 ## Good first ideas
 
-- Archive messages when they are labeled, so the rescue detection no longer mistakes freshly labeled mail for a manual rescue (see the README's known limitations).
 - Add unit tests for `extract_email`, the triage rules, and the whitelist logic by mocking the Gmail service.
 - Make labels and the receipt pattern configurable from a file instead of constants.
 - Support more than five accounts in the workflow without editing the `env` block.

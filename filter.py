@@ -242,8 +242,11 @@ def _triage(service, label_ids: dict, acct: dict, query: str = "in:inbox is:unre
             if sender in whitelist:
                 continue
 
+            # Every label below also archives the message. This keeps "Zz.-labeled
+            # AND in inbox" meaning exactly one thing: the user moved it back.
+
             if RECEIPT_RE.search(subject) or RECEIPT_RE.search(snippet):
-                apply_label(service, msg_id, label_ids["Zz. Finances"])
+                apply_label(service, msg_id, label_ids["Zz. Finances"], archive=True)
                 counts["Zz. Finances"] += 1
                 continue
 
@@ -251,11 +254,11 @@ def _triage(service, label_ids: dict, acct: dict, query: str = "in:inbox is:unre
             has_bulk = headers.get("precedence", "").lower() == "bulk"
             has_unsub_body = "unsubscribe" in snippet.lower()
             if has_unsub_header or has_bulk or has_unsub_body:
-                apply_label(service, msg_id, label_ids["Zz. News"])
+                apply_label(service, msg_id, label_ids["Zz. News"], archive=True)
                 counts["Zz. News"] += 1
                 continue
 
-            apply_label(service, msg_id, label_ids["Zz. Later"])
+            apply_label(service, msg_id, label_ids["Zz. Later"], archive=True)
             counts["Zz. Later"] += 1
 
         except HttpError as e:
