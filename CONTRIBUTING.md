@@ -21,11 +21,12 @@ Thanks for wanting to help. ZzMail is intentionally small, so a good change is e
 - **Never commit secrets or personal data.** That includes tokens, client secrets, and real `state.json` contents.
 - Keep the script dependency light. Think twice before adding a package.
 - Keep behavior safe by default: no sending mail, no permanent deletion, no broader OAuth scopes without a strong reason and a README update.
+- Add or update tests for any behavior change, and run them before opening a pull request: `python -m unittest discover -s tests -t . -v`.
 - Update the README when behavior or setup changes.
 
 ## Good first ideas
 
-- Add unit tests for `extract_email`, the triage rules, and the whitelist logic by mocking the Gmail service.
+- Grow the test suite. `tests/fake_gmail.py` is a minimal fake, so extending it (for example to honor date filters in queries) unlocks more tests.
 - Make labels and the receipt pattern configurable from a file instead of constants.
 - Support more than five accounts in the workflow without editing the `env` block.
 - Add a dry run mode that logs what would change without modifying anything.

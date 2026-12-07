@@ -1,0 +1,129 @@
+"""A tiny in-memory stand-in for the Gmail API client, just enough for ZzMail."""
+
+import re
+
+
+class _Call:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def execute(self):
+        return self._fn()
+
+
+class FakeGmail:
+    """Mimics the parts of service.users().messages() and .labels() that ZzMail uses."""
+
+    def __init__(self):
+        self._msgs = {}      # id -> message dict
+        self._labels = {}    # name -> id
+        self._next = 0
+        self.modify_calls = 0
+
+    # -- test setup and inspection -----------------------------------------
+    def add_message(self, sender, labels=("INBOX", "UNREAD"), subject="", snippet="",
+                    to="me@example.com", cc="", bcc="", extra_headers=None):
+        self._next += 1
+        msg_id = f"m{self._next}"
+        self._msgs[msg_id] = {
+            "from": sender, "to": to, "cc": cc, "bcc": bcc, "subject": subject,
+            "snippet": snippet, "extra": dict(extra_headers or {}), "labels": set(labels),
+        }
+        return msg_id
+
+    def add_label(self, name):
+        self._labels[name] = f"L_{name}"
+        return self._labels[name]
+
+    def labels_of(self, msg_id):
+        return set(self._msgs[msg_id]["labels"])
+
+    def label_names(self):
+        return set(self._labels)
+
+    # -- API surface ----------------------------------------------------------
+    def users(self):
+        return _Users(self)
+
+    def search(self, q):
+        """Support only the query terms ZzMail uses. Date filters are ignored."""
+        label_ids = {i: n for n, i in self._labels.items()}
+        terms = re.findall(r"label:Zz\. \w+|-?in:\w+|is:unread", q)
+        out = []
+        for msg_id, m in self._msgs.items():
+            names = {label_ids.get(l, l) for l in m["labels"]}
+            ok = True
+            for t in terms:
+                if t.startswith("label:"):
+                    ok &= t[len("label:"):] in names
+                elif t == "is:unread":
+                    ok &= "UNREAD" in m["labels"]
+                elif t == "in:anywhere":
+                    pass
+                elif t.startswith("-in:"):
+                    ok &= t[len("-in:"):].upper() not in m["labels"]
+                elif t.startswith("in:"):
+                    ok &= t[len("in:"):].upper() in m["labels"]
+            if ok:
+                out.append(msg_id)
+        return out
+
+
+class _Users:
+    def __init__(self, fake):
+        self.f = fake
+
+    def messages(self):
+        return _Messages(self.f)
+
+    def labels(self):
+        return _Labels(self.f)
+
+
+class _Messages:
+    def __init__(self, fake):
+        self.f = fake
+
+    def list(self, userId, q="", maxResults=100, pageToken=None):
+        def run():
+            ids = self.f.search(q)
+            start = int(pageToken or 0)
+            out = {"messages": [{"id": i} for i in ids[start:start + maxResults]]}
+            if start + maxResults < len(ids):
+                out["nextPageToken"] = str(start + maxResults)
+            return out
+        return _Call(run)
+
+    def get(self, userId, id, format="full", metadataHeaders=None):
+        def run():
+            m = self.f._msgs[id]
+            headers = [
+                {"name": "From", "value": m["from"]},
+                {"name": "To", "value": m["to"]},
+                {"name": "Cc", "value": m["cc"]},
+                {"name": "Bcc", "value": m["bcc"]},
+                {"name": "Subject", "value": m["subject"]},
+            ] + [{"name": k, "value": v} for k, v in m["extra"].items()]
+            return {"id": id, "snippet": m["snippet"], "labelIds": sorted(m["labels"]),
+                    "payload": {"headers": headers}}
+        return _Call(run)
+
+    def modify(self, userId, id, body):
+        def run():
+            self.f.modify_calls += 1
+            labels = self.f._msgs[id]["labels"]
+            labels.update(body.get("addLabelIds", []))
+            labels.difference_update(body.get("removeLabelIds", []))
+            return {"id": id}
+        return _Call(run)
+
+
+class _Labels:
+    def __init__(self, fake):
+        self.f = fake
+
+    def list(self, userId):
+        return _Call(lambda: {"labels": [{"name": n, "id": i} for n, i in self.f._labels.items()]})
+
+    def create(self, userId, body):
+        return _Call(lambda: {"name": body["name"], "id": self.f.add_label(body["name"])})

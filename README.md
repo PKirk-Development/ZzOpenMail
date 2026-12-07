@@ -122,6 +122,7 @@ Each run loads `state.json`, processes every account, then saves `state.json` ba
 |------|---------|
 | `filter.py` | The whole application. |
 | `auth_setup.py` | One time local helper that runs the Google sign in and prints a token. |
+| `tests/` | Unit tests that run against a fake in-memory Gmail service. No network or real account needed. |
 | `state.json` | Per account whitelist, blocklist, and onboarding flag. Written by the bot. |
 | `requirements.txt` | Python dependencies. |
 | `.github/workflows/run.yml` | The hourly workflow. |
@@ -207,6 +208,15 @@ These are open invitations to improve things.
 - **Snippet based keywords.** Only Gmail's short preview is checked.
 - **500 message cap per query.** A huge backlog may take several runs.
 - **Commit noise.** `state.json` is committed on every run.
+
+## Running the tests
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -s tests -t . -v
+```
+
+The tests use a small fake Gmail service in `tests/fake_gmail.py`, so they never touch a real mailbox. GitHub runs them on every push and pull request.
 
 ## Contributing
 

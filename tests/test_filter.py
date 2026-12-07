@@ -1,0 +1,276 @@
+import logging
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import filter as zz  # noqa: E402  (the module is named filter.py)
+from tests.fake_gmail import FakeGmail  # noqa: E402
+
+ME = "me@example.com"
+
+logging.disable(logging.CRITICAL)  # keep test output quiet
+
+
+def fresh_acct(**kw):
+    acct = {"onboarded": False, "whitelist": [], "blocklist": []}
+    acct.update(kw)
+    return acct
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.g = FakeGmail()
+        self.label_ids = zz.ensure_labels(self.g)
+
+    def lid(self, name):
+        return self.label_ids[name]
+
+
+class TestExtractEmail(unittest.TestCase):
+    def test_plain_and_display_name(self):
+        self.assertEqual(zz.extract_email("a@b.com"), "a@b.com")
+        self.assertEqual(zz.extract_email("Jane Doe <Jane.Doe@Example.COM>"), "jane.doe@example.com")
+
+    def test_plus_addressing_kept(self):
+        self.assertEqual(zz.extract_email("x <receipts+acct_1@stripe.com>"), "receipts+acct_1@stripe.com")
+
+    def test_empty_and_garbage(self):
+        self.assertEqual(zz.extract_email(""), "")
+        self.assertEqual(zz.extract_email(None), "")
+        self.assertEqual(zz.extract_email("no address here"), "")
+
+
+class TestAccountState(unittest.TestCase):
+    def test_creates_default_and_is_stable(self):
+        state = {}
+        a = zz.account_state(state, "x@example.com")
+        self.assertEqual(a, {"onboarded": False, "whitelist": [], "blocklist": []})
+        a["whitelist"].append("f@example.com")
+        self.assertIs(zz.account_state(state, "x@example.com"), a)
+
+
+class TestEnsureLabels(Base):
+    def test_creates_all_four(self):
+        self.assertEqual(self.g.label_names(), set(zz.LABELS))
+
+    def test_no_duplicates_on_second_call(self):
+        before = dict(self.label_ids)
+        again = zz.ensure_labels(self.g)
+        self.assertEqual(before, again)
+        self.assertEqual(len(self.g.label_names()), 4)
+
+
+class TestTriage(Base):
+    def run_triage(self, whitelist=(), blocklist=(), query="in:inbox is:unread"):
+        acct = fresh_acct(whitelist=list(whitelist), blocklist=list(blocklist))
+        zz._triage(self.g, self.label_ids, acct, query=query)
+
+    def assert_sorted(self, msg_id, label):
+        labels = self.g.labels_of(msg_id)
+        self.assertIn(self.lid(label), labels)
+        self.assertNotIn("INBOX", labels, "labeled mail must be archived")
+        self.assertIn("UNREAD", labels, "unread status must be kept")
+
+    def test_blocklisted_sender_is_vaporized(self):
+        m = self.g.add_message("Spam <bad@example.com>")
+        self.run_triage(blocklist=["bad@example.com"])
+        self.assert_sorted(m, "Zz. Vaporize")
+
+    def test_blocklist_beats_whitelist(self):
+        m = self.g.add_message("both@example.com")
+        self.run_triage(whitelist=["both@example.com"], blocklist=["both@example.com"])
+        self.assert_sorted(m, "Zz. Vaporize")
+
+    def test_whitelisted_sender_untouched(self):
+        m = self.g.add_message("friend@example.com", subject="Your receipt")
+        self.run_triage(whitelist=["friend@example.com"])
+        self.assertEqual(self.g.labels_of(m), {"INBOX", "UNREAD"})
+
+    def test_receipt_in_subject(self):
+        m = self.g.add_message("shop@example.com", subject="Order Confirmation #12")
+        self.run_triage()
+        self.assert_sorted(m, "Zz. Finances")
+
+    def test_receipt_in_snippet(self):
+        m = self.g.add_message("shop@example.com", snippet="Thanks for your purchase")
+        self.run_triage()
+        self.assert_sorted(m, "Zz. Finances")
+
+    def test_receipt_rule_beats_news_rule(self):
+        m = self.g.add_message("promo@example.com", subject="Billing update",
+                               extra_headers={"List-Unsubscribe": "<mailto:u@example.com>"})
+        self.run_triage()
+        self.assert_sorted(m, "Zz. Finances")
+
+    def test_news_by_list_unsubscribe_header(self):
+        m = self.g.add_message("news@example.com", extra_headers={"List-Unsubscribe": "<x>"})
+        self.run_triage()
+        self.assert_sorted(m, "Zz. News")
+
+    def test_news_by_precedence_bulk(self):
+        m = self.g.add_message("news@example.com", extra_headers={"Precedence": "Bulk"})
+        self.run_triage()
+        self.assert_sorted(m, "Zz. News")
+
+    def test_news_by_unsubscribe_in_snippet(self):
+        m = self.g.add_message("news@example.com", snippet="Click to UNSUBSCRIBE")
+        self.run_triage()
+        self.assert_sorted(m, "Zz. News")
+
+    def test_precedence_other_value_is_not_bulk(self):
+        m = self.g.add_message("who@example.com", extra_headers={"Precedence": "list"})
+        self.run_triage()
+        self.assert_sorted(m, "Zz. Later")
+
+    def test_fallback_is_later(self):
+        m = self.g.add_message("stranger@example.com", subject="hello")
+        self.run_triage()
+        self.assert_sorted(m, "Zz. Later")
+
+    def test_ongoing_query_skips_read_mail(self):
+        m = self.g.add_message("stranger@example.com", labels=("INBOX",))
+        self.run_triage()
+        self.assertEqual(self.g.labels_of(m), {"INBOX"})
+
+    def test_onboarding_query_includes_read_mail(self):
+        m = self.g.add_message("stranger@example.com", labels=("INBOX",))
+        self.run_triage(query="in:inbox")
+        self.assertIn(self.lid("Zz. Later"), self.g.labels_of(m))
+        self.assertNotIn("INBOX", self.g.labels_of(m))
+
+    def test_sender_matching_is_case_insensitive(self):
+        m = self.g.add_message("Friend <FRIEND@Example.com>")
+        self.run_triage(whitelist=["friend@example.com"])
+        self.assertEqual(self.g.labels_of(m), {"INBOX", "UNREAD"})
+
+
+class TestRescueAndVaporize(Base):
+    def test_moved_back_message_whitelists_sender(self):
+        # In inbox AND carrying a Zz. label = user moved it back.
+        self.g.add_message("rescued@example.com", labels=("INBOX", self.lid("Zz. News")))
+        acct = fresh_acct(blocklist=["rescued@example.com"])
+        zz._detect_manual_rescues(self.g, self.label_ids, acct)
+        self.assertIn("rescued@example.com", acct["whitelist"])
+        self.assertNotIn("rescued@example.com", acct["blocklist"])
+
+    def test_plain_inbox_mail_is_not_a_rescue(self):
+        self.g.add_message("someone@example.com")
+        acct = fresh_acct()
+        zz._detect_manual_rescues(self.g, self.label_ids, acct)
+        self.assertEqual(acct["whitelist"], [])
+
+    def test_regression_triaged_mail_is_never_mistaken_for_a_rescue(self):
+        """The bug: labeled mail stayed in the inbox, so the next run whitelisted its sender."""
+        self.g.add_message("newsletter@example.com", extra_headers={"List-Unsubscribe": "<x>"})
+        self.g.add_message("stranger@example.com")
+        acct = fresh_acct()
+        zz._triage(self.g, self.label_ids, acct)
+        zz._detect_manual_rescues(self.g, self.label_ids, acct)
+        self.assertEqual(acct["whitelist"], [])
+
+    def test_vaporize_folder_populates_blocklist(self):
+        self.g.add_message("dropped@example.com", labels=(self.lid("Zz. Vaporize"),))
+        acct = fresh_acct(whitelist=["dropped@example.com", "keep@example.com"])
+        zz._scan_vaporize(self.g, acct)
+        self.assertEqual(acct["blocklist"], ["dropped@example.com"])
+        self.assertEqual(acct["whitelist"], ["keep@example.com"])
+
+    def test_vaporize_scan_noop_when_empty(self):
+        acct = fresh_acct(whitelist=["a@example.com"])
+        zz._scan_vaporize(self.g, acct)
+        self.assertEqual(acct["blocklist"], [])
+        self.assertEqual(acct["whitelist"], ["a@example.com"])
+
+
+class TestWhitelistSeeding(Base):
+    def test_bidirectional_contacts_only(self):
+        self.g.add_message(ME, labels=("SENT",), to="Both <both@example.com>, sentonly@example.com",
+                           cc="cc@example.com")
+        self.g.add_message("both@example.com", labels=("INBOX",))
+        self.g.add_message("cc@example.com", labels=("INBOX",))
+        self.g.add_message("receivedonly@example.com", labels=("INBOX",))
+        result = zz._collect_bidirectional(self.g, "2026/01/01")
+        self.assertEqual(result, {"both@example.com", "cc@example.com"})
+
+    def test_sent_mail_is_not_counted_as_received(self):
+        self.g.add_message(ME, labels=("SENT",), to="x@example.com")
+        self.assertEqual(zz._collect_bidirectional(self.g, "2026/01/01"), set())
+
+
+class TestHousekeeping(Base):
+    def test_mark_spam_read(self):
+        s = self.g.add_message("s@example.com", labels=("SPAM", "UNREAD"))
+        zz._mark_spam_read(self.g)
+        self.assertEqual(self.g.labels_of(s), {"SPAM"})
+
+    def test_mark_spam_read_skips_when_nothing_to_do(self):
+        self.g.add_message("s@example.com", labels=("SPAM",))
+        zz._mark_spam_read(self.g)
+        self.assertEqual(self.g.modify_calls, 0)
+
+    def test_archive_labeled_inbox_keeps_label_and_unread(self):
+        m = self.g.add_message("a@example.com", labels=("INBOX", "UNREAD", self.lid("Zz. Later")))
+        plain = self.g.add_message("b@example.com")
+        zz._archive_labeled_inbox(self.g, self.label_ids)
+        self.assertEqual(self.g.labels_of(m), {"UNREAD", self.lid("Zz. Later")})
+        self.assertIn("INBOX", self.g.labels_of(plain))
+
+    def test_list_messages_pages_and_caps(self):
+        for i in range(250):
+            self.g.add_message(f"u{i}@example.com")
+        self.assertEqual(len(zz.list_messages(self.g, "in:inbox")), 250)
+        self.assertEqual(len(zz.list_messages(self.g, "in:inbox", max_results=120)), 120)
+
+
+class TestOnboardAndOngoing(Base):
+    def test_onboard_sets_flag_and_sorts_everything(self):
+        self.g.add_message(ME, labels=("SENT",), to="friend@example.com")
+        friend = self.g.add_message("friend@example.com", labels=("INBOX",))
+        stranger = self.g.add_message("stranger@example.com", labels=("INBOX",))  # read mail too
+        spam = self.g.add_message("junk@example.com", labels=("SPAM", "UNREAD"))
+        acct = fresh_acct()
+        zz.onboard(self.g, self.label_ids, acct)
+        self.assertTrue(acct["onboarded"])
+        self.assertEqual(acct["whitelist"], ["friend@example.com"])
+        self.assertEqual(self.g.labels_of(friend), {"INBOX"})
+        self.assertIn(self.lid("Zz. Later"), self.g.labels_of(stranger))
+        self.assertNotIn("INBOX", self.g.labels_of(stranger))
+        self.assertNotIn("UNREAD", self.g.labels_of(spam))
+
+    def test_ongoing_does_not_whitelist_automated_senders(self):
+        """Two consecutive ongoing runs must not turn labeled mail into whitelist entries."""
+        self.g.add_message("noreply@shop.example.com", subject="Your receipt")
+        acct = fresh_acct(onboarded=True)
+        zz.ongoing(self.g, self.label_ids, acct)
+        zz.ongoing(self.g, self.label_ids, acct)
+        self.assertEqual(acct["whitelist"], [])
+
+    def test_ongoing_rescue_then_future_mail_stays_in_inbox(self):
+        self.g.add_message("rescued@example.com", labels=("INBOX", self.lid("Zz. Later")))
+        acct = fresh_acct(onboarded=True)
+        zz.ongoing(self.g, self.label_ids, acct)
+        self.assertIn("rescued@example.com", acct["whitelist"])
+        new = self.g.add_message("rescued@example.com")
+        zz.ongoing(self.g, self.label_ids, acct)
+        self.assertEqual(self.g.labels_of(new), {"INBOX", "UNREAD"})
+
+
+class TestRunAccount(unittest.TestCase):
+    def test_returns_false_and_does_not_raise_on_failure(self):
+        from unittest import mock
+        with mock.patch.object(zz, "build_service", side_effect=RuntimeError("boom")):
+            self.assertFalse(zz.run_account("a@example.com", "{}", {"accounts": {}}))
+
+    def test_returns_true_and_marks_onboarded(self):
+        from unittest import mock
+        g = FakeGmail()
+        state = {"accounts": {}}
+        with mock.patch.object(zz, "build_service", return_value=g):
+            self.assertTrue(zz.run_account("a@example.com", "{}", state))
+        self.assertTrue(state["accounts"]["a@example.com"]["onboarded"])
+
+
+if __name__ == "__main__":
+    unittest.main()
