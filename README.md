@@ -146,7 +146,7 @@ Each run loads `state.json`, processes every account, then saves `state.json` ba
 | `filter.py` | The whole application. |
 | `auth_setup.py` | One time local helper that runs the Google sign in and prints a token. |
 | `tests/` | Unit tests that run against a fake in-memory Gmail service. No network or real account needed. |
-| `state.json` | Per account whitelist, blocklist, and onboarding flag. Written by the bot. |
+| `state.json` | Per account whitelist, blocklist, onboarding flag, and time of the last scan. Written by the bot. |
 | `requirements.txt` | Python dependencies. |
 | `.github/workflows/run.yml` | The hourly workflow. |
 
@@ -164,7 +164,7 @@ The sender is the lowercased address from the `From` header. Ongoing runs only l
 
 **Onboarding (first run per account):** create labels, seed the whitelist from 90 days of two way contacts, import existing `Zz. Vaporize` senders as blocks, sort the whole inbox, archive already labeled inbox mail, mark spam read.
 
-**Ongoing (every later run):** add new two way contacts to the whitelist, detect manual rescues, import new `Zz. Vaporize` senders, mark spam read, sort unread inbox mail.
+**Ongoing (every later run):** add new two way contacts to the whitelist (using only mail since the previous run, tracked by `last_scan` in `state.json`, with a 10 minute overlap), detect manual rescues, import new `Zz. Vaporize` senders, mark spam read, sort unread inbox mail.
 
 **State file format:**
 
@@ -173,6 +173,7 @@ The sender is the lowercased address from the `From` header. Ongoing runs only l
   "accounts": {
     "you@gmail.com": {
       "onboarded": true,
+      "last_scan": 1800000000,
       "whitelist": ["friend@example.com"],
       "blocklist": ["spammer@example.com"]
     }
@@ -190,7 +191,8 @@ There are no config files. Behavior is set by constants at the top of `filter.py
 | `LABELS` | the four `Zz.` labels | Labels created and used. |
 | `RECEIPT_RE` | see sorting rules | Pattern for the finance rule. |
 | `ONBOARDING_HISTORY_DAYS` | `90` | Lookback for the first whitelist seed. |
-| `INCREMENTAL_HOURS` | `2` | Lookback for ongoing whitelist updates. |
+| `FALLBACK_LOOKBACK_HOURS` | `24` | Lookback for an account that has no `last_scan` yet. |
+| `SCAN_OVERLAP_SECONDS` | `600` | How far before the last run to re-check, in case Gmail indexed mail late. |
 | `HTTP_TIMEOUT_SECONDS` | `30` | Timeout for GitHub API calls. |
 | `ZZMAIL_DRY_RUN` (env) | unset | Set to `1` for a dry run. Same as `--dry-run`. |
 
@@ -226,7 +228,7 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 These are open invitations to improve things.
 
-- **The incremental window is really a day.** Gmail's `after:` search takes a date, not a time, so the 2 hour window is coarser than it looks.
+- **Friendships that span runs can be missed.** The whitelist is built from mail since the previous run. If you email someone on Monday and they first reply on Thursday, the two halves are never seen in the same window, so they are not added automatically. Rescuing one of their messages from a `Zz.` label still whitelists them.
 - **Lists only grow.** Nothing ages out of the whitelist or blocklist automatically.
 - **Exact address matching.** Two addresses from the same company are separate senders.
 - **Snippet based keywords.** Only Gmail's short preview is checked.

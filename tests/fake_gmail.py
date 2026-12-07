@@ -1,6 +1,7 @@
 """A tiny in-memory stand-in for the Gmail API client, just enough for ZzMail."""
 
 import re
+import time
 
 
 class _Call:
@@ -22,12 +23,13 @@ class FakeGmail:
 
     # -- test setup and inspection -----------------------------------------
     def add_message(self, sender, labels=("INBOX", "UNREAD"), subject="", snippet="",
-                    to="me@example.com", cc="", bcc="", extra_headers=None):
+                    to="me@example.com", cc="", bcc="", extra_headers=None, ts=None):
         self._next += 1
         msg_id = f"m{self._next}"
         self._msgs[msg_id] = {
             "from": sender, "to": to, "cc": cc, "bcc": bcc, "subject": subject,
             "snippet": snippet, "extra": dict(extra_headers or {}), "labels": set(labels),
+            "ts": time.time() if ts is None else ts,   # seconds since the epoch
         }
         return msg_id
 
@@ -53,13 +55,16 @@ class FakeGmail:
         return _Users(self)
 
     def search(self, q):
-        """Support only the query terms ZzMail uses. Date filters are ignored."""
+        """Support only the query terms ZzMail uses. Only epoch after: filters are honored."""
         label_ids = {i: n for n, i in self._labels.items()}
         terms = re.findall(r"label:Zz\. \w+|-?in:\w+|is:unread", q)
+        # after:<unix seconds> is honored. after:YYYY/MM/DD date filters are ignored.
+        epoch = re.search(r"after:(\d{9,})\b", q)
+        after_ts = int(epoch.group(1)) if epoch else None
         out = []
         for msg_id, m in self._msgs.items():
             names = {label_ids.get(l, l) for l in m["labels"]}
-            ok = True
+            ok = after_ts is None or m["ts"] >= after_ts
             for t in terms:
                 if t.startswith("label:"):
                     ok &= t[len("label:"):] in names
@@ -112,6 +117,7 @@ class _Messages:
                 {"name": "Subject", "value": m["subject"]},
             ] + [{"name": k, "value": v} for k, v in m["extra"].items()]
             return {"id": id, "snippet": m["snippet"], "labelIds": sorted(m["labels"]),
+                    "internalDate": str(int(m["ts"] * 1000)),
                     "payload": {"headers": headers}}
         return _Call(run)
 

@@ -46,7 +46,7 @@ class TestAccountState(unittest.TestCase):
     def test_creates_default_and_is_stable(self):
         state = {}
         a = zz.account_state(state, "x@example.com")
-        self.assertEqual(a, {"onboarded": False, "whitelist": [], "blocklist": []})
+        self.assertEqual(a, {"onboarded": False, "last_scan": None, "whitelist": [], "blocklist": []})
         a["whitelist"].append("f@example.com")
         self.assertIs(zz.account_state(state, "x@example.com"), a)
 
@@ -270,6 +270,94 @@ class TestRunAccount(unittest.TestCase):
         with mock.patch.object(zz, "build_service", return_value=g):
             self.assertTrue(zz.run_account("a@example.com", "{}", state))
         self.assertTrue(state["accounts"]["a@example.com"]["onboarded"])
+
+
+NOW = 1_800_000_000          # a fixed "current time" for the incremental scan tests
+HOUR = 3600
+
+
+class TestIncrementalScan(Base):
+    """Ongoing runs only look at mail newer than the previous run's last_scan."""
+
+    def run_ongoing(self, acct):
+        from unittest import mock
+        with mock.patch.object(zz.time, "time", return_value=NOW):
+            zz.ongoing(self.g, self.label_ids, acct)
+
+    def friend_pair(self, addr, ts):
+        self.g.add_message(ME, labels=("SENT",), to=addr, ts=ts)
+        self.g.add_message(addr, labels=("INBOX",), ts=ts)
+
+    def test_only_mail_newer_than_last_scan_is_considered(self):
+        last = NOW - 2 * HOUR
+        self.friend_pair("old@example.com", last - HOUR)          # before the last run
+        self.friend_pair("new@example.com", last + 30 * 60)       # after the last run
+        acct = fresh_acct(onboarded=True, last_scan=last)
+        self.run_ongoing(acct)
+        self.assertEqual(acct["whitelist"], ["new@example.com"])
+
+    def test_small_overlap_catches_late_indexed_mail(self):
+        last = NOW - 2 * HOUR
+        self.friend_pair("late@example.com", last - 5 * 60)       # 5 minutes before last run
+        acct = fresh_acct(onboarded=True, last_scan=last)
+        self.run_ongoing(acct)
+        self.assertEqual(acct["whitelist"], ["late@example.com"])
+
+    def test_last_scan_advances_to_run_start(self):
+        acct = fresh_acct(onboarded=True, last_scan=NOW - 5 * HOUR)
+        self.run_ongoing(acct)
+        self.assertEqual(acct["last_scan"], NOW)
+
+    def test_last_scan_not_advanced_when_run_fails(self):
+        from unittest import mock
+        acct = fresh_acct(onboarded=True, last_scan=NOW - 5 * HOUR)
+        with mock.patch.object(zz.time, "time", return_value=NOW), \
+                mock.patch.object(zz, "_triage", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                zz.ongoing(self.g, self.label_ids, acct)
+        self.assertEqual(acct["last_scan"], NOW - 5 * HOUR)
+
+    def test_missing_last_scan_falls_back_to_a_day(self):
+        self.friend_pair("recent@example.com", NOW - 23 * HOUR)
+        self.friend_pair("stale@example.com", NOW - 25 * HOUR)
+        acct = fresh_acct(onboarded=True)   # no last_scan, like an account from an older version
+        self.run_ongoing(acct)
+        self.assertEqual(acct["whitelist"], ["recent@example.com"])
+        self.assertEqual(acct["last_scan"], NOW)
+
+    def test_gmail_is_asked_with_unix_seconds_not_a_date(self):
+        from unittest import mock
+        last = NOW - 2 * HOUR
+        acct = fresh_acct(onboarded=True, last_scan=last)
+        with mock.patch.object(zz.time, "time", return_value=NOW), \
+                mock.patch.object(zz, "list_messages", wraps=zz.list_messages) as lm:
+            zz.ongoing(self.g, self.label_ids, acct)
+        queries = [c.args[1] for c in lm.call_args_list]
+        expected = f"after:{last - zz.SCAN_OVERLAP_SECONDS}"
+        self.assertTrue(any(q.startswith("in:sent") and expected in q for q in queries), queries)
+        self.assertTrue(any("-in:sent" in q and expected in q for q in queries), queries)
+
+    def test_exact_cutoff_is_enforced_even_if_gmail_returns_older_mail(self):
+        # A date-only after: filter is ignored by the fake, like Gmail returning a whole day.
+        self.friend_pair("old@example.com", NOW - 10 * HOUR)
+        self.friend_pair("new@example.com", NOW - 1 * HOUR)
+        result = zz._collect_bidirectional(self.g, "2026/01/01", min_ms=(NOW - 2 * HOUR) * 1000)
+        self.assertEqual(result, {"new@example.com"})
+
+    def test_onboarding_records_last_scan(self):
+        from unittest import mock
+        acct = fresh_acct()
+        with mock.patch.object(zz.time, "time", return_value=NOW):
+            zz.onboard(self.g, self.label_ids, acct)
+        self.assertEqual(acct["last_scan"], NOW)
+
+    def test_onboarding_still_uses_the_full_history_window(self):
+        self.friend_pair("oldfriend@example.com", NOW - 60 * 24 * HOUR)   # 60 days ago
+        acct = fresh_acct()
+        from unittest import mock
+        with mock.patch.object(zz.time, "time", return_value=NOW):
+            zz.onboard(self.g, self.label_ids, acct)
+        self.assertEqual(acct["whitelist"], ["oldfriend@example.com"])
 
 
 class DryRunBase(unittest.TestCase):

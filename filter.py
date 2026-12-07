@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 from google.auth.transport.requests import Request
@@ -38,7 +39,10 @@ RECEIPT_RE = re.compile(
 )
 
 ONBOARDING_HISTORY_DAYS = 90
-INCREMENTAL_HOURS = 2
+# Ongoing runs only look at mail newer than the previous run ("last_scan" in state.json).
+# These two settings tune that:
+FALLBACK_LOOKBACK_HOURS = 24   # used when an account has no last_scan yet
+SCAN_OVERLAP_SECONDS = 600     # re-check this much older mail, in case Gmail indexed it late
 HTTP_TIMEOUT_SECONDS = 30
 
 # Dry run: read everything, log what would change, modify nothing.
@@ -107,6 +111,7 @@ def save_state(state: dict) -> None:
 def account_state(state: dict, email: str) -> dict:
     state.setdefault("accounts", {}).setdefault(email, {
         "onboarded": False,
+        "last_scan": None,
         "whitelist": [],
         "blocklist": [],
     })
@@ -170,6 +175,7 @@ def get_headers(service, msg_id: str) -> dict[str, str]:
     ).execute()
     headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
     headers["_labels"] = msg.get("labelIds", [])
+    headers["_internal_ms"] = int(msg.get("internalDate", 0) or 0)
     return headers
 
 
@@ -207,13 +213,19 @@ def apply_label(service, msg_id: str, label_id: str, archive: bool = False) -> N
 # Shared helpers (used by both onboarding and ongoing)
 # ---------------------------------------------------------------------------
 
-def _collect_bidirectional(service, cutoff_date: str) -> set[str]:
-    """Return email addresses that appear in both sent-to and received-from since cutoff."""
-    sent_ids = list_messages(service, f"in:sent after:{cutoff_date}")
+def _collect_bidirectional(service, after, min_ms: int = 0) -> set[str]:
+    """Return email addresses that appear in both sent-to and received-from since `after`.
+
+    `after` is whatever Gmail's after: operator accepts: a YYYY/MM/DD date or Unix seconds.
+    `min_ms` is an optional exact cutoff (message time in milliseconds) checked on our side,
+    so a message older than the cutoff is never counted even if Gmail returns it."""
+    sent_ids = list_messages(service, f"in:sent after:{after}")
     sent_to: set[str] = set()
     for msg_id in sent_ids:
         try:
             h = get_headers(service, msg_id)
+            if h["_internal_ms"] < min_ms:
+                continue
             for field in ["to", "cc", "bcc"]:
                 for addr in h.get(field, "").split(","):
                     e = extract_email(addr)
@@ -222,11 +234,13 @@ def _collect_bidirectional(service, cutoff_date: str) -> set[str]:
         except HttpError:
             pass
 
-    recv_ids = list_messages(service, f"in:anywhere -in:sent after:{cutoff_date}")
+    recv_ids = list_messages(service, f"in:anywhere -in:sent after:{after}")
     recv_from: set[str] = set()
     for msg_id in recv_ids:
         try:
             h = get_headers(service, msg_id)
+            if h["_internal_ms"] < min_ms:
+                continue
             e = extract_email(h.get("from", ""))
             if e:
                 recv_from.add(e)
@@ -360,6 +374,7 @@ def _mark_spam_read(service) -> None:
 
 def onboard(service, label_ids: dict, acct: dict) -> None:
     log.info("Onboarding: starting first-time setup")
+    started = int(time.time())
 
     # Seed whitelist from full 90-day history
     cutoff = (datetime.now(timezone.utc) - timedelta(days=ONBOARDING_HISTORY_DAYS)).strftime("%Y/%m/%d")
@@ -382,6 +397,7 @@ def onboard(service, label_ids: dict, acct: dict) -> None:
     # Mark all spam read
     _mark_spam_read(service)
 
+    acct["last_scan"] = started
     acct["onboarded"] = True
     log.info("Onboarding complete")
 
@@ -391,9 +407,12 @@ def onboard(service, label_ids: dict, acct: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def ongoing(service, label_ids: dict, acct: dict) -> None:
-    # Incremental whitelist sync - only look at recent sent mail
-    cutoff = (datetime.now(timezone.utc) - timedelta(hours=INCREMENTAL_HOURS)).strftime("%Y/%m/%d")
-    bidirectional = _collect_bidirectional(service, cutoff)
+    # Incremental whitelist sync: only look at mail newer than the previous run.
+    # Record the start time now, so mail that arrives while we run is seen next time.
+    started = int(time.time())
+    since = acct.get("last_scan") or started - FALLBACK_LOOKBACK_HOURS * 3600
+    after = max(0, int(since) - SCAN_OVERLAP_SECONDS)
+    bidirectional = _collect_bidirectional(service, after, min_ms=after * 1000)
     whitelist = set(acct["whitelist"])
     new_addrs = bidirectional - whitelist
     if new_addrs:
@@ -407,6 +426,9 @@ def ongoing(service, label_ids: dict, acct: dict) -> None:
     _scan_vaporize(service, acct)
     _mark_spam_read(service)
     _triage(service, label_ids, acct, query="in:inbox is:unread")
+
+    # Only advance the marker once the whole run succeeded.
+    acct["last_scan"] = started
 
 
 # ---------------------------------------------------------------------------
