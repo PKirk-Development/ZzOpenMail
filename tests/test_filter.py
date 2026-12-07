@@ -570,6 +570,81 @@ class TestMainOnlyCommitsOnChange(unittest.TestCase):
         save.assert_not_called()
 
 
+class TestDeadTokenMessage(unittest.TestCase):
+    TOKEN = '{"refresh_token": "SUPER-SECRET-REFRESH-TOKEN", "client_secret": "SUPER-SECRET-CLIENT"}'
+
+    def dead(self):
+        from google.auth.exceptions import RefreshError
+        return RefreshError("invalid_grant: Bad Request", {"error": "invalid_grant"})
+
+    def run_account(self, slot, annotations=False, side_effect=None):
+        import contextlib
+        import io
+        from unittest import mock
+        buf = io.StringIO()
+        env = {"GITHUB_ACTIONS": "true"} if annotations else {}
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, logging.CRITICAL)
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(zz, "build_service", side_effect=side_effect or self.dead()), \
+                contextlib.redirect_stdout(buf), \
+                self.assertLogs("zzmail", level="INFO") as cm:
+            ok = zz.run_account("pal@example.com", self.TOKEN, {"accounts": {}}, slot)
+        return ok, "\n".join(cm.output), buf.getvalue()
+
+    def test_names_the_account_and_the_secret_to_replace(self):
+        ok, logs, _ = self.run_account(2)
+        self.assertFalse(ok)
+        self.assertIn("pal@example.com has expired or was revoked", logs)
+        self.assertIn("GMAIL_ACCOUNT_2", logs)
+        self.assertIn("auth_setup.py", logs)
+        self.assertIn("Testing status", logs)
+
+    def test_without_a_slot_it_still_gives_useful_help(self):
+        ok, logs, _ = self.run_account(None)
+        self.assertFalse(ok)
+        self.assertIn("GMAIL_ACCOUNT_N", logs)
+
+    def test_token_and_secrets_never_appear_in_output(self):
+        _, logs, out = self.run_account(1, annotations=True)
+        for text in (logs, out):
+            self.assertNotIn("SUPER-SECRET", text)
+
+    def test_github_annotation_is_emitted_on_actions_only(self):
+        _, _, out = self.run_account(3, annotations=True)
+        self.assertTrue(out.startswith("::error title=Gmail token expired for pal@example.com::"), out)
+        self.assertIn("GMAIL_ACCOUNT_3", out)
+        self.assertEqual(out.count("\n"), 1, "annotation must be a single line")
+        _, _, quiet = self.run_account(3, annotations=False)
+        self.assertEqual(quiet, "")
+
+    def test_other_errors_keep_the_generic_message(self):
+        ok, logs, out = self.run_account(1, annotations=True, side_effect=RuntimeError("boom"))
+        self.assertFalse(ok)
+        self.assertIn("Failed to process pal@example.com: RuntimeError: boom", logs)
+        self.assertNotIn("expired or was revoked", logs)
+        self.assertEqual(out, "")
+
+    def test_main_reports_the_right_secret_number(self):
+        from unittest import mock
+        seen = []
+        real = zz.run_account
+
+        def spy(email, token, state, slot=None):
+            seen.append((email, slot))
+            return True
+
+        env = {"GMAIL_ACCOUNT_1": 'a@example.com:{"x": 1}', "GMAIL_ACCOUNT_2": 'b@example.com:{"x": 2}',
+               "GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "argv", ["filter.py"]), \
+                mock.patch.object(zz, "run_account", side_effect=spy), \
+                mock.patch.object(zz, "load_state", return_value={"accounts": {}, "_sha": None}), \
+                mock.patch.object(zz, "save_state"):
+            zz.main()
+        self.assertEqual(seen, [("a@example.com", 1), ("b@example.com", 2)])
+
+
 class DryRunBase(unittest.TestCase):
     def setUp(self):
         self._orig = (zz.DRY_RUN, zz._dry_run_changes)

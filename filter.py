@@ -17,6 +17,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -513,8 +514,22 @@ def ongoing(service, label_ids: dict, acct: dict) -> None:
 # Per-account entry point
 # ---------------------------------------------------------------------------
 
-def run_account(email: str, token_json: str, state: dict) -> bool:
-    """Process one account. Returns True on success, False if it failed."""
+def _token_help(email: str, slot: int | None) -> str:
+    """One-line, copy-pasteable instructions for replacing a dead Gmail token.
+    Never includes the token itself."""
+    secret = f"GMAIL_ACCOUNT_{slot}" if slot else "its GMAIL_ACCOUNT_N secret"
+    return (
+        f"Gmail access for {email} has expired or was revoked. "
+        f"To fix it: on your computer run `python auth_setup.py --credentials client_secret.json`, "
+        f"sign in as {email}, then update the {secret} secret to `{email}:<new token json>`. "
+        f"If your Google OAuth app is still in Testing status, publish it first or the new "
+        f"token will expire in 7 days."
+    )
+
+
+def run_account(email: str, token_json: str, state: dict, slot: int | None = None) -> bool:
+    """Process one account. Returns True on success, False if it failed.
+    `slot` is the number N of its GMAIL_ACCOUNT_N secret, used in error help."""
     log.info(f"--- Processing {email} ---")
     try:
         service = build_service(token_json)
@@ -526,6 +541,15 @@ def run_account(email: str, token_json: str, state: dict) -> bool:
         else:
             ongoing(service, label_ids, acct)
         return True
+
+    except RefreshError as e:
+        help_text = _token_help(email, slot)
+        log.error(f"Failed to process {email}: Google rejected the saved token. Google said: {e}")
+        log.error(help_text)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Shows up as a red annotation on the workflow run summary page.
+            print(f"::error title=Gmail token expired for {email}::{help_text}", flush=True)
+        return False
 
     except Exception as e:
         log.error(f"Failed to process {email}: {type(e).__name__}: {e}")
@@ -556,7 +580,7 @@ def main():
             break
         email, _, token_json = val.partition(":")
         if email and token_json:
-            accounts.append((email.strip(), token_json.strip()))
+            accounts.append((email.strip(), token_json.strip(), i))
         i += 1
 
     if not accounts:
@@ -564,7 +588,7 @@ def main():
         sys.exit(1)
 
     before = copy.deepcopy({k: v for k, v in state.items() if k != "_sha"})
-    results = [run_account(email, token_json, state) for email, token_json in accounts]
+    results = [run_account(email, token_json, state, slot) for email, token_json, slot in accounts]
 
     if state_changed(before, state):
         save_state(state)

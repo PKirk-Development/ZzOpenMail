@@ -56,12 +56,14 @@ Do this once for all of your accounts.
 
 1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create a project.
 2. Enable the **Gmail API** for the project.
-3. Configure the **OAuth consent screen**. Add each Gmail address you plan to use as a test user. Apps left in "Testing" status get refresh tokens that expire after 7 days, so move the app to "In production" if you want tokens that last. For personal use you can leave it unverified and accept Google's warning screen for your own accounts.
+3. Configure the **OAuth consent screen**. Add each Gmail address you plan to use as a test user. Apps left in "Testing" status get refresh tokens that expire after 7 days, so move the app to "In production" (**Publish app**) before you make any tokens if you want them to last. For personal use you can leave it unverified and accept Google's warning screen for your own accounts.
 4. Go to **APIs & Services, Credentials, Create Credentials, OAuth client ID**, choose **Desktop app**, and download the JSON file as `client_secret.json`.
 
 Keep `client_secret.json` outside the repository folder, or rely on `.gitignore`, which already excludes it.
 
 ### 3. Generate a token for each account
+
+New to this? [docs/AUTH_SETUP.md](docs/AUTH_SETUP.md) walks through publishing the app, making tokens, and updating the secrets in plain language.
 
 On your own computer, from a clone of your repository:
 
@@ -144,6 +146,7 @@ Each run loads `state.json` and processes every account. If anything changed, it
 | File | Purpose |
 |------|---------|
 | `filter.py` | The whole application. |
+| `docs/AUTH_SETUP.md` | Plain language guide to publishing the Google app, making tokens, and replacing expired ones. |
 | `auth_setup.py` | One time local helper that runs the Google sign in and prints a token. |
 | `tests/` | Unit tests that run against a fake in-memory Gmail service. No network or real account needed. |
 | `state.json` | Per account whitelist, blocklist, onboarding flag, and time of the last scan. Written by the bot. |
@@ -219,7 +222,7 @@ See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 | `No accounts configured` | `GMAIL_ACCOUNT_1` is missing or empty. Check the secret name. |
 | An account is never processed | Gap in the secret numbering, or the value has no colon. |
 | Run fails with `Failed to process <email>` | That account errored, usually a bad or expired token. The other accounts still ran and state was saved, and the run is marked failed so you get notified. |
-| `invalid_grant` or refresh errors | Token expired or revoked (7 days for apps in Testing status). Rerun `auth_setup.py` and update the secret. |
+| `Gmail access for <email> has expired or was revoked` (also shown as a red annotation on the run, with `invalid_grant` in the log) | That account's saved token no longer works. This happens after 7 days for OAuth apps in Testing status, or after you revoke access or change the password. The message names the secret to replace. Publish the OAuth app first, rerun `auth_setup.py` for that account, and update the secret. Step by step: [docs/AUTH_SETUP.md](docs/AUTH_SETUP.md). |
 | `403` when saving state | The workflow lacks `contents: write`, or branch protection blocks the bot commit. |
 | `409` or `422` when saving state | `state.json` changed during the run, for example from a manual edit. Rerun. |
 | Labels appear twice | A label was renamed. Names must match exactly, including the space after the period. |
